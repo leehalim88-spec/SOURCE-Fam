@@ -3548,8 +3548,11 @@ SOURCEP - plot the equipotentials and trajectories of a source
 usage:
   python3 SOURCEP.py [<root>] [options]
 
-With no <root>, SOURCEP looks for a usable project automatically and uses
-it, so plain `python3 SOURCEP.py` is enough to see the bundled example.
+With no <root>, SOURCEP asks which project to plot, exactly as the C
+original prompts for the root filename.  From IDLE, where there is no
+command line, a .dat file dialog is offered instead.  Pressing ENTER with
+nothing typed uses the first project it found; if none was found, the
+bundled example stands in so the program never dead-ends.
 
 <root> is the project name without a file extension, not a file name.
 SOURCEP reads <root>.dat and <root>.pot, and picks up <root>.eqp and
@@ -3619,6 +3622,9 @@ def _project_label(path_no_ext, cwd):
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv",
               "site-packages", "AppData", "Windows", "Program Files",
               "Program Files (x86)"}
+
+# what a usable project has to consist of
+_POT_REQUIRED = ("dat", "pot")
 
 
 def _scan_dir(top, cwd, max_depth, out, used):
@@ -3861,44 +3867,105 @@ def resolve_project(name):
             and os.path.isfile(candidate + ".pot")):
         return candidate
 
+    # The list printed when asking shows "examples/example2" for a project
+    # in a subfolder, and people then type just "example2".  Match on the
+    # file name alone so both spellings work.
+    wanted = os.path.basename(s)
+    for label, _dat in find_projects():
+        if os.path.basename(label) == wanted:
+            return label
+
     # nothing matched: hand it back so the reader reports exactly which
     # file is missing rather than a guess
     return s
 
 
-def ask_for_project(initial=None):
-    """Ask which project to plot.
+def _missing_parts(root):
+    """Which of the files a project needs are still absent."""
+    return [e for e in _POT_REQUIRED if not os.path.isfile(root + "." + e)]
 
-    A file dialog is offered first, because that is the natural gesture
-    when the program is started from an editor rather than a console.
-    Typing the name is the fallback, and it is only attempted when there
-    really is somewhere to type.
+
+def _list_projects_on(stream, projects):
+    """Name the projects that are ready to use, one per line."""
+    if not projects:
+        return
+    stream.write("Projects ready to use:\n")
+    for name, _ in projects:
+        stream.write("    %s\n" % name)
+    stream.write("\n")
+
+
+def ask_for_project(initial=None, projects=None, default=None):
+    """Ask which project to plot, the way the C original does.
+
+    The original prompts for the root filename at this point.  This port
+    has to ask as well: taking whichever project happens to be found first
+    is a guess, and a guess plots data the operator never asked for.
     """
-    sys.stdout.write(
-        "\nNo project has been chosen yet.\n"
-        "Pick the project's .dat file, or type its name.\n\n")
-    sys.stdout.flush()
+    projects = projects or []
 
-    # 1) the native file dialog
-    path = pick_dat_file(initial)
-    if path:
-        return resolve_project(path)
+    # From IDLE there is no command line to type on, so offer the dialog.
+    if _in_idle():
+        path = pick_dat_file(initial)
+        if path:
+            return resolve_project(path)
 
-    # 2) typed input, when a console (or IDLE's shell) is attached
     if not _can_type():
-        return None
+        return default
 
-    sys.stdout.write(
-        "No file was chosen.  Type the project name, or leave it blank "
-        "to use the bundled example.\n")
+    if not projects:
+        explain_missing_project()
+
+    _list_projects_on(sys.stdout, projects)
+
+    sys.stdout.write("Enter the root filename of the project to plot.\n")
+    if default:
+        sys.stdout.write("Press ENTER to accept %s\n" % default)
+    else:
+        sys.stdout.write("For example:  X-ray   or   examples/example1\n")
     sys.stdout.flush()
-    try:
-        typed = input("Project name or .dat file: ")
-    except (EOFError, KeyboardInterrupt):
-        sys.stdout.write("\n")
-        return None
 
-    return resolve_project(typed)
+    tries = 0
+    while tries < 5:
+        tries += 1
+        try:
+            typed = input("Root filename: ")
+        except (EOFError, KeyboardInterrupt):
+            sys.stdout.write("\n")
+            return default
+
+        typed = typed.strip().strip('"').strip("'")
+        if not typed:
+            return default
+
+        chosen = resolve_project(typed)
+
+        if chosen is None or "dat" in _missing_parts(chosen):
+            # Nothing to read: ask again rather than plot something else,
+            # which is what the operator would not expect.
+            sys.stdout.write("\n  No %s.dat was found.  Try again.\n\n"
+                             % (chosen or typed))
+            sys.stdout.flush()
+            continue
+
+        missing = _missing_parts(chosen)
+        if not missing:
+            return chosen
+
+        # The name was understood but its partner is absent.  Say which,
+        # and how to make it, instead of quietly using another project.
+        sys.stdout.write("\n%s.dat is there, but this project also needs:"
+                         "\n" % chosen)
+        for extension in missing:
+            sys.stdout.write("    %s.%s\n" % (chosen, extension))
+        sys.stdout.write(
+            "\nSOURCEP reads the potentials that SOURCEV computed, so run\n"
+            "that first:\n")
+        sys.stdout.write("    python3 SOURCEV.py %s\n\n" % chosen)
+        sys.stdout.flush()
+        return chosen
+
+    return default
 
 
 # ----------------------------------------------------------------------
@@ -4289,17 +4356,6 @@ def pick_dat_file(initial=None):
                 pass
 
 
-def _announce_project(root, projects):
-    """Say which project is being plotted, and name the others."""
-    sys.stdout.write("Using project %s\n" % root)
-    if len(projects) > 1:
-        sys.stdout.write("  (others available:")
-        for name, _ in projects[1:]:
-            sys.stdout.write(" %s" % name)
-        sys.stdout.write(")\n")
-        sys.stdout.write("  pick one with:  python3 SOURCEP.py <root>\n")
-
-
 def main(argv):
     options = {}
     root = None
@@ -4359,21 +4415,14 @@ def main(argv):
             return 2
 
     if root is None:
-        # No name given: use a project that is present rather than
-        # refusing to run.  This is the case that used to stop with a
-        # usage screen.
+        # No name given.  Ask for it, the way the C original prompts for the
+        # root filename.  Picking whichever project happens to be found
+        # first would plot data the operator never asked for.
         projects = find_projects()
-        if projects and not _in_idle():
-            root = projects[0][0]
-            _announce_project(root, projects)
-        elif _can_type():
-            # From IDLE (or a console with nothing found) the operator's
-            # own data is usually nowhere near this script, so ask: this
-            # is the only route that opens the .dat file dialog.
-            root = ask_for_project()
-            if root is None and projects:
-                root = projects[0][0]
-                _announce_project(root, projects)
+
+        if _can_type():
+            root = ask_for_project(projects=projects,
+                                   default=projects[0][0] if projects else None)
             if root is None:
                 root = _unpack_demo()
                 sys.stdout.write(
