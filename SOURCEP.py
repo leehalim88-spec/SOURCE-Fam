@@ -3548,11 +3548,8 @@ SOURCEP - plot the equipotentials and trajectories of a source
 usage:
   python3 SOURCEP.py [<root>] [options]
 
-With no <root>, SOURCEP asks which project to plot, exactly as the C
-original prompts for the root filename.  From IDLE, where there is no
-command line, a .dat file dialog is offered instead.  Pressing ENTER with
-nothing typed uses the first project it found; if none was found, the
-bundled example stands in so the program never dead-ends.
+With no <root>, SOURCEP looks for a usable project automatically and uses
+it, so plain `python3 SOURCEP.py` is enough to see the bundled example.
 
 <root> is the project name without a file extension, not a file name.
 SOURCEP reads <root>.dat and <root>.pot, and picks up <root>.eqp and
@@ -3623,9 +3620,6 @@ _SKIP_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv",
               "site-packages", "AppData", "Windows", "Program Files",
               "Program Files (x86)"}
 
-# what a usable project has to consist of
-_POT_REQUIRED = ("dat", "pot")
-
 
 def _scan_dir(top, cwd, max_depth, out, used):
     """Add every project under `top` to `out`, at most max_depth deep."""
@@ -3666,19 +3660,6 @@ def _scan_dir(top, cwd, max_depth, out, used):
             out.append((_project_label(os.path.join(d, stem), cwd), full))
 
 
-def _script_dir():
-    """The folder holding this script.
-
-    ``__file__`` is absent when the code is fed to exec() by a host such as
-    some editors, so fall back to the working directory rather than raising
-    a NameError on the way to the file dialog.
-    """
-    path = globals().get("__file__")
-    if not path:
-        return os.getcwd()
-    return os.path.dirname(os.path.abspath(path))
-
-
 def find_projects():
     """Return [(root, dat_path)] for every usable project.
 
@@ -3688,7 +3669,7 @@ def find_projects():
     examples/ subfolder rather than beside the script, and the first entry
     is therefore the best default.
     """
-    here = _script_dir()
+    here = os.path.dirname(os.path.abspath(__file__))
     cwd = os.getcwd()
 
     starts = []
@@ -3706,114 +3687,12 @@ def find_projects():
     return out
 
 
-def _collect_extension(top, extension, max_depth):
-    """Return every file with `extension` under `top`, at most max_depth deep.
-
-    ``_scan_dir`` only reports *usable* projects; this reports what is
-    actually there, which is what a "nothing found" explanation needs.
-    """
-    found = []
-    queue = [(top, 0)]
-    while queue:
-        d, depth = queue.pop(0)
-        try:
-            names = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for name in names:
-            full = os.path.join(d, name)
-            if os.path.isdir(full):
-                if depth >= max_depth:
-                    continue
-                if name.startswith(".") or name in _SKIP_DIRS:
-                    continue
-                queue.append((full, depth + 1))
-            elif name.lower().endswith(extension):
-                found.append(full)
-    return found
-
-
-def _searched_folders():
-    here = _script_dir()
-    cwd = os.getcwd()
-    out = []
-    for d in (cwd, here):
-        d = os.path.normpath(d)
-        if d not in out:
-            out.append(d)
-    return out
-
-
-def explain_missing_project(stream=sys.stdout):
-    """Say what is missing, instead of only that something is.
-
-    "No project found" is not much help when the operator has been
-    collecting data files: the usual cause is a folder full of .dat files
-    with no matching .pot beside them, because the .pot is calculated by
-    SOURCEV rather than supplied.  Name those files so the reason is
-    obvious at a glance.
-    """
-    stream.write("SOURCEP: no usable project was found.\n\n")
-
-    stream.write("A project is two files with the same name in one folder:\n")
-    stream.write("    <root>.dat   the input data       (you write this)\n")
-    stream.write("    <root>.pot   the potentials       (SOURCEV makes it)\n\n")
-
-    folders = _searched_folders()
-    stream.write("Searched:\n")
-    for d in folders:
-        stream.write("    %s\n" % d)
-    stream.write("\n")
-
-    dat_files = []
-    for d in folders:
-        dat_files.extend(_collect_extension(d, ".dat", 3))
-
-    # the same file can be reached from more than one folder
-    seen = set()
-    unique = []
-    for path in dat_files:
-        key = os.path.realpath(path)
-        if key not in seen:
-            seen.add(key)
-            unique.append(path)
-
-    if not unique:
-        stream.write("No .dat file was found in the folders above.\n")
-        stream.write("Put your data files beside this script, or name one:\n")
-        stream.write("    python SOURCEP.py <root>\n")
-        return
-
-    stream.write("Found these .dat files:\n")
-    for path in unique:
-        stem = path[:-4]
-        has_pot = os.path.isfile(stem + ".pot")
-        stream.write("    %s  %s\n"
-                     % (path, "" if has_pot else "  <- no matching .pot"))
-    stream.write("\n")
-
-    lonely = [p for p in unique if not os.path.isfile(p[:-4] + ".pot")]
-    if lonely:
-        stream.write("The .pot file is missing, and that is the whole "
-                     "problem:\n")
-        stream.write("SOURCEP plots the potentials, which SOURCEV calculates "
-                     "from\n")
-        stream.write("the .dat and writes out as <root>.pot.\n\n")
-        stream.write("So run SOURCEV (or the Python port) on the same "
-                     "project first:\n")
-        stream.write("    python SOURCEV.py %s\n"
-                     % (lonely[0][:-4],))
-        stream.write("\nThen plot it:\n")
-        stream.write("    python SOURCEP.py %s\n" % (lonely[0][:-4],))
-    else:
-        stream.write("A .pot file exists, so name the project explicitly:\n")
-        stream.write("    python SOURCEP.py <root>\n")
-
-
 def list_projects():
     projects = find_projects()
     if not projects:
-        explain_missing_project()
+        sys.stdout.write("No project found.\n")
+        sys.stdout.write(
+            "A project needs <root>.dat and <root>.pot in the same folder.\n")
         return 1
 
     sys.stdout.write("Projects that can be used:\n")
@@ -3861,111 +3740,60 @@ def resolve_project(name):
 
     # a bare name that is not beside the current directory, but is beside
     # the script, is the usual case when started from an editor
-    here = _script_dir()
+    here = os.path.dirname(os.path.abspath(__file__))
     candidate = os.path.join(here, s)
     if (os.path.isfile(candidate + ".dat")
             and os.path.isfile(candidate + ".pot")):
         return candidate
-
-    # The list printed when asking shows "examples/example2" for a project
-    # in a subfolder, and people then type just "example2".  Match on the
-    # file name alone so both spellings work.
-    wanted = os.path.basename(s)
-    for label, _dat in find_projects():
-        if os.path.basename(label) == wanted:
-            return label
 
     # nothing matched: hand it back so the reader reports exactly which
     # file is missing rather than a guess
     return s
 
 
-def _missing_parts(root):
-    """Which of the files a project needs are still absent."""
-    return [e for e in _POT_REQUIRED if not os.path.isfile(root + "." + e)]
+def ask_for_project():
+    """Ask which project to plot, since none could be found.
 
-
-def _list_projects_on(stream, projects):
-    """Name the projects that are ready to use, one per line."""
-    if not projects:
-        return
-    stream.write("Projects ready to use:\n")
-    for name, _ in projects:
-        stream.write("    %s\n" % name)
-    stream.write("\n")
-
-
-def ask_for_project(initial=None, projects=None, default=None):
-    """Ask which project to plot, the way the C original does.
-
-    The original prompts for the root filename at this point.  This port
-    has to ask as well: taking whichever project happens to be found first
-    is a guess, and a guess plots data the operator never asked for.
+    A file dialog is offered when one is available, because that is the
+    natural gesture when the program is started from an editor rather than
+    a console; typing the name is the fallback.
     """
-    projects = projects or []
+    sys.stdout.write(
+        "\nNo .dat / .pot pair was found next to this script.\n"
+        "Pick the project's .dat file, or type its name.\n\n")
 
-    # From IDLE there is no command line to type on, so offer the dialog.
-    if _in_idle():
-        path = pick_dat_file(initial)
+    # 1) a native file dialog, if this Python has one
+    try:
+        import tkinter
+        from tkinter import filedialog
+
+        win = tkinter.Tk()
+        win.withdraw()
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        path = filedialog.askopenfilename(
+            title="Select the project's .dat file",
+            filetypes=[("SOURCE data", "*.dat"), ("All files", "*.*")])
+        try:
+            win.destroy()
+        except Exception:
+            pass
         if path:
             return resolve_project(path)
+        # the dialog was cancelled: fall through and let them type
+    except Exception:
+        pass
 
-    if not _can_type():
-        return default
+    # 2) typed input
+    try:
+        typed = input("Project name or .dat file (blank to stop): ")
+    except (EOFError, KeyboardInterrupt):
+        sys.stdout.write("\n")
+        return None
 
-    if not projects:
-        explain_missing_project()
-
-    _list_projects_on(sys.stdout, projects)
-
-    sys.stdout.write("Enter the root filename of the project to plot.\n")
-    if default:
-        sys.stdout.write("Press ENTER to accept %s\n" % default)
-    else:
-        sys.stdout.write("For example:  X-ray   or   examples/example1\n")
-    sys.stdout.flush()
-
-    tries = 0
-    while tries < 5:
-        tries += 1
-        try:
-            typed = input("Root filename: ")
-        except (EOFError, KeyboardInterrupt):
-            sys.stdout.write("\n")
-            return default
-
-        typed = typed.strip().strip('"').strip("'")
-        if not typed:
-            return default
-
-        chosen = resolve_project(typed)
-
-        if chosen is None or "dat" in _missing_parts(chosen):
-            # Nothing to read: ask again rather than plot something else,
-            # which is what the operator would not expect.
-            sys.stdout.write("\n  No %s.dat was found.  Try again.\n\n"
-                             % (chosen or typed))
-            sys.stdout.flush()
-            continue
-
-        missing = _missing_parts(chosen)
-        if not missing:
-            return chosen
-
-        # The name was understood but its partner is absent.  Say which,
-        # and how to make it, instead of quietly using another project.
-        sys.stdout.write("\n%s.dat is there, but this project also needs:"
-                         "\n" % chosen)
-        for extension in missing:
-            sys.stdout.write("    %s.%s\n" % (chosen, extension))
-        sys.stdout.write(
-            "\nSOURCEP reads the potentials that SOURCEV computed, so run\n"
-            "that first:\n")
-        sys.stdout.write("    python3 SOURCEV.py %s\n\n" % chosen)
-        sys.stdout.flush()
-        return chosen
-
-    return default
+    return resolve_project(typed)
 
 
 # ----------------------------------------------------------------------
@@ -4287,75 +4115,6 @@ def _in_idle():
     return type(sys.stdout).__module__.startswith("idlelib")
 
 
-def _can_type():
-    """True when there is somewhere to type an answer.
-
-    IDLE has no command line but does hand stdin to the shell window, so
-    it counts.  A program started from a pipe or from a double-clicked
-    file has nothing to read from, and must not block on input().
-    """
-    if _in_idle():
-        return True
-    try:
-        return sys.stdin is not None and sys.stdin.isatty()
-    except Exception:
-        return False
-
-
-def pick_dat_file(initial=None):
-    """Show the native file dialog for the project's .dat file.
-
-    Returns the chosen path, or None when the dialog is unavailable (a
-    headless machine, or a Python built without tkinter) or the operator
-    cancels it.
-    """
-    try:
-        import tkinter
-        from tkinter import filedialog
-    except Exception:
-        return None
-
-    win = None
-    made_win = False
-    try:
-        win = tkinter._default_root
-    except Exception:
-        win = None
-
-    try:
-        if win is None:
-            win = tkinter.Tk()
-            made_win = True
-            win.withdraw()
-        try:
-            win.attributes("-topmost", True)
-        except Exception:
-            pass
-        # the window has to be realised before a dialog can be raised above
-        # it, otherwise the dialog can open behind the editor
-        try:
-            win.update()
-        except Exception:
-            pass
-
-        options = {"title": "Select the project's .dat file",
-                   "parent": win,
-                   "filetypes": [("SOURCE data", "*.dat"),
-                                 ("All files", "*.*")]}
-        if initial and os.path.isdir(initial):
-            options["initialdir"] = initial
-
-        return filedialog.askopenfilename(**options) or None
-    except Exception:
-        return None
-    finally:
-        if made_win and win is not None:
-            try:
-                win.destroy()
-            except Exception:
-                pass
-
-
 def main(argv):
     options = {}
     root = None
@@ -4415,27 +4174,38 @@ def main(argv):
             return 2
 
     if root is None:
-        # No name given.  Ask for it, the way the C original prompts for the
-        # root filename.  Picking whichever project happens to be found
-        # first would plot data the operator never asked for.
+        # No name given: use a project that is present rather than
+        # refusing to run.  This is the case that used to stop with a
+        # usage screen.
         projects = find_projects()
-
-        if _can_type():
-            root = ask_for_project(projects=projects,
-                                   default=projects[0][0] if projects else None)
-            if root is None:
-                root = _unpack_demo()
+        if projects:
+            root = projects[0][0]
+            sys.stdout.write("Using project %s\n" % root)
+            if len(projects) > 1:
+                sys.stdout.write("  (others available:")
+                for name, _ in projects[1:]:
+                    sys.stdout.write(" %s" % name)
+                sys.stdout.write(")\n")
                 sys.stdout.write(
-                    "\nNothing chosen, so the bundled example is being "
-                    "plotted.\n")
-        else:
-            # No console and no dialog: plot the example carried in this
-            # file rather than stopping, since there is nothing to ask.
+                    "  pick one with:  python3 SOURCEP.py <root>\n")
+        elif _in_idle() or not sys.stdin.isatty():
+            # Started from an editor such as IDLE, or with no console to
+            # type into: plot the example carried in this file instead of
+            # stopping, since there is nothing to ask.
             root = _unpack_demo()
             sys.stdout.write(
                 "No project beside this script, so the bundled example is "
                 "being plotted.\n")
             sys.stdout.write("  (use --list to see projects, or name one)\n")
+        else:
+            # A console is available, so ask which project to plot.  The
+            # bundled example stays as a fallback when nothing is chosen.
+            root = ask_for_project()
+            if root is None:
+                root = _unpack_demo()
+                sys.stdout.write(
+                    "\nNothing chosen, so the bundled example is being "
+                    "plotted.\n")
 
     # A very common mistake is passing a file name.  Say so plainly
     # instead of reporting that "<root>.dat.dat" cannot be opened.
