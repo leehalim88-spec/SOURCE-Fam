@@ -2734,6 +2734,41 @@ def read_data(root, options):
     set_plotting_arrays()
 
 
+USAGE = """\
+SOURCEP - plot the equipotentials and trajectories of a source
+
+usage:
+  python3 SOURCEP.py <root> [options]
+
+The argument <root> is the project name without a file extension, not a
+file name.  SOURCEP reads <root>.dat and <root>.pot, and picks up
+<root>.eqp and <root>.ray when they exist:
+
+  dat   input data         (required)
+  pot   computed potentials (required)
+  eqp   equipotential values (optional)
+  ray   trajectories        (optional)
+
+So for the bundled example in examples/ use:
+
+  python3 SOURCEP.py examples/example1
+
+options:
+  --scene FILE   also write a drawing for viewer.html
+  --log FILE     write the drawing-primitive log
+  --zcen Z       centre of the plot in z, in the data units
+                 (default: the recommended value, i.e. what pressing
+                 ENTER at the prompt would accept)
+  --rcen R       centre of the plot in r, in the data units
+  --scale S      plot scale, overriding both the z and r scale
+  -h, --help     show this message
+"""
+
+
+def print_usage(stream):
+    stream.write(USAGE)
+
+
 def main(argv):
     options = {}
     root = None
@@ -2744,7 +2779,10 @@ def main(argv):
     i = 1
     while i < len(argv):
         arg = argv[i]
-        if arg == '--scene' and i + 1 < len(argv):
+        if arg in ('-h', '--help'):
+            print_usage(sys.stdout)
+            return 0
+        elif arg == '--scene' and i + 1 < len(argv):
             scene_path = argv[i + 1]
             i += 2
         elif arg == '--log' and i + 1 < len(argv):
@@ -2755,23 +2793,45 @@ def main(argv):
             try:
                 options[key] = float(argv[i + 1])
             except ValueError:
-                sys.stderr.write("bad value for %s\n" % arg)
+                sys.stderr.write(
+                    "SOURCEP: %s needs a number, got %r\n\n"
+                    % (arg, argv[i + 1]))
+                print_usage(sys.stderr)
                 return 2
             i += 2
-        elif arg.startswith('--'):
-            sys.stderr.write("unknown option %s\n" % arg)
+        elif arg in ('--zcen', '--rcen', '--scale', '--scene', '--log'):
+            sys.stderr.write("SOURCEP: %s needs a value\n\n" % arg)
+            print_usage(sys.stderr)
+            return 2
+        elif arg.startswith('-') and arg != '-':
+            sys.stderr.write("SOURCEP: unknown option %s\n\n" % arg)
+            print_usage(sys.stderr)
             return 2
         elif root is None:
             root = arg
             i += 1
         else:
-            sys.stderr.write("unexpected argument %s\n" % arg)
+            sys.stderr.write("SOURCEP: unexpected argument %s\n" % arg)
+            sys.stderr.write(
+                "        <root> is the project name without an extension,\n"
+                "        so there should be only one.\n\n")
+            print_usage(sys.stderr)
             return 2
 
     if root is None:
+        sys.stderr.write("SOURCEP: no project name given\n\n")
+        print_usage(sys.stderr)
+        return 2
+
+    # A very common mistake is passing a file name.  Say so plainly
+    # instead of reporting that "<root>.dat.dat" cannot be opened.
+    if root.endswith(('.dat', '.pot', '.eqp', '.ray', '.con')):
         sys.stderr.write(
-            "usage: python3 SOURCEP.py <root> "
-            "[--zcen Z] [--rcen R] [--scale S] [--scene out.json] [--log p.log]\n")
+            "SOURCEP: give the project name without an extension.\n"
+            "        %r looks like a file name; drop the extension:\n"
+            "            python3 SOURCEP.py %s\n\n"
+            % (root, root.rsplit('.', 1)[0]))
+        print_usage(sys.stderr)
         return 2
 
     try:
