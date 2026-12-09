@@ -5,8 +5,13 @@ __pycache__/
 *.ray
 *.fcs
 
-# ...except the golden reference outputs used by verify_examples.py
+# ...except the optical properties that SOURCEB reads, which belong
+# beside the example data, and the golden copies verify_examples.py uses
 !expected/*.opt
+!examples/*.opt
 
 # ...and the example trajectory files, needed by verify_sourcep.py
 !examples/*.ray
+
+# ...and the golden brightness tables used by verify_sourceb.py
+!expected/*.bri
