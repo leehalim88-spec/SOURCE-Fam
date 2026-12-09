@@ -61,8 +61,10 @@ def main():
 
             log = os.path.join(work, "plot.log")
             proc = subprocess.run(
-                [sys.executable, SOUCEP, root, "--log", log],
-                cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                [sys.executable, SOUCEP, root, "--log", log,
+                 "--no-window"],
+                cwd=work, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if proc.returncode != 0:
                 print("%-10s FAIL (exit %d)" % (root, proc.returncode))
                 print(proc.stdout.decode("utf-8", "replace").strip()[-800:])
