@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOURCEP Viewer — 등전위선 · 궤적</title>
+<style>
+  :root {
+    --bg: #14161a;
+    --panel: #1c1f26;
+    --line: #2b303a;
+    --ink: #e6e9ef;
+    --dim: #8b94a3;
+    --accent: #4ea1ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.5 -apple-system, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    flex: 0 0 auto;
+  }
+  header h1 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0;
+    letter-spacing: .2px;
+  }
+  header h1 span { color: var(--accent); }
+  .spacer { flex: 1; }
+  select, button {
+    background: #252a33;
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font: inherit;
+    cursor: pointer;
+  }
+  select:hover, button:hover { border-color: var(--accent); }
+  main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  #stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    min-width: 0;
+    min-height: 0;
+  }
+  #paper {
+    background: #ffffff;
+    border-radius: 3px;
+    box-shadow: 0 10px 40px rgba(0,0,0,.55);
+    max-width: 100%;
+    max-height: 100%;
+  }
+  aside {
+    width: 330px;
+    flex: 0 0 auto;
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  aside h2 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .9px;
+    color: var(--dim);
+    margin: 0;
+    padding: 12px 14px 8px;
+    font-weight: 600;
+  }
+  #meta { padding: 0 14px 12px; border-bottom: 1px solid var(--line); }
+  #meta dl { margin: 0; display: grid; grid-template-columns: 96px 1fr; gap: 3px 10px; font-size: 12.5px; }
+  #meta dt { color: var(--dim); }
+  #meta dd { margin: 0; word-break: break-all; }
+  #legend { padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+  .swatch { display: inline-block; width: 22px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 8px; }
+  #consoleWrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #console {
+    margin: 0;
+    padding: 0 14px 14px;
+    overflow: auto;
+    font: 11.5px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    color: #b6bfcc;
+    white-space: pre-wrap;
+    flex: 1;
+  }
+  #drop {
+    position: fixed;
+    inset: 0;
+    background: rgba(20,22,26,.86);
+    border: 3px dashed var(--accent);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    z-index: 20;
+  }
+  #drop.on { display: flex; }
+  #err { color: #ff7a7a; padding: 0 14px 12px; font-size: 12.5px; }
+  @media (max-width: 900px) {
+    main { flex-direction: column; }
+    aside { width: auto; height: 42%; border-left: none; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>SOURCEP <span>Viewer</span></h1>
+  <select id="sceneSel" title="장면 선택">
+    <option value="scenes/example1.json">example1 — Simple CRT gun</option>
+    <option value="scenes/example2.json">example2</option>
+    <option value="scenes/example3.json">example3</option>
+  </select>
+  <button id="rerender" title="다시 그리기">다시 그리기</button>
+  <button id="savePng" title="PNG 저장">PNG 저장</button>
+  <div class="spacer"></div>
+  <button id="pick" title="scene.json 열기">scene.json 열기</button>
+</header>
+
+<main>
+  <div id="stage"><canvas id="paper" width="1200" height="900"></canvas></div>
+  <aside>
+    <h2>Plot</h2>
+    <div id="meta"><dl>
+      <dt>제목</dt><dd id="mTitle">—</dd>
+      <dt>단위</dt><dd id="mUnits">—</dd>
+      <dt>등전위선</dt><dd id="mEqp">—</dd>
+      <dt>궤적</dt><dd id="mRay">—</dd>
+      <dt>자기렌즈</dt><dd id="mMag">—</dd>
+      <dt>그리기 명령</dt><dd id="mOps">—</dd>
+    </dl></div>
+    <div id="legend">
+      <div><span class="swatch" style="background:#111"></span>경계 · 축척 · 제목</div>
+      <div><span class="swatch" style="background:#0a0"></span>정전 등전위선</div>
+      <div><span class="swatch" style="background:#e00"></span>전자 궤적</div>
+      <div><span class="swatch" style="background:#00c"></span>유전체</div>
+    </div>
+    <div id="consoleWrap">
+      <h2>실행 로그</h2>
+      <pre id="console"></pre>
+    </div>
+    <div id="err"></div>
+  </aside>
+</main>
+
+<div id="drop">scene.json 파일을 놓으세요</div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------
+// Pen table — same numbering as plot.h
+// ---------------------------------------------------------------------
+const PEN = {
+  1:  { ink: "#111111", w: 1.15 },   // BLACK
+  2:  { ink: "#d21f1f", w: 1.15 },   // RED
+  3:  { ink: "#0a9e2e", w: 1.15 },   // GREEN
+  4:  { ink: "#1b45d8", w: 1.15 },   // BLUE
+  5:  { ink: "#0aa6b8", w: 1.15 },   // CYAN
+  6:  { ink: "#b8149e", w: 1.15 },   // MAGENTA
+  7:  { ink: "#c9a300", w: 1.15 },   // YELLOW
+  8:  { ink: "#8a8a8a", w: 1.15 },   // WHITE (on paper: grey)
+  9:  { ink: "#111111", w: 2.4  },   // THICK_BLACK
+  10: { ink: "#d21f1f", w: 2.4  },
+  11: { ink: "#0a9e2e", w: 2.4  },
+  12: { ink: "#1b45d8", w: 2.4  },
+  13: { ink: "#0aa6b8", w: 2.4  },
+  14: { ink: "#b8149e", w: 2.4  },
+  15: { ink: "#c9a300", w: 2.4  }
+};
+
+const COLS = 80;   // character grid of plot.h
+const ROWS = 40;
+
+const canvas = document.getElementById("paper");
+const ctx = canvas.getContext("2d");
+
+let scene = null;
+
+// ---------------------------------------------------------------------
+// rendering
+// ---------------------------------------------------------------------
+function render(sc) {
+  scene = sc;
+  const W = canvas.width;
+  const H = canvas.height;
+  const pageW = sc.page.width;    // 0.24
+  const pageH = sc.page.height;   // 0.18
+  const win = sc.window || { zmin: 0, zmax: 1, rmin: 0, rmax: 1 };
+
+  // data -> page fractions -> device pixels
+  const dz = win.zmax - win.zmin;
+  const dr = win.rmax - win.rmin;
+  const sx = dz !== 0 ? pageW / dz : 0;
+  const sy = dr !== 0 ? pageH / dr : 0;
+
+  const toX = (z) => (z - win.zmin) * sx / pageW * W;
+  // r increases upwards in the plot, y increases downwards on the canvas
+  const toY = (r) => H - (r - win.rmin) * sy / pageH * H;
+
+  // character cell, row 1 at the bottom, col counted from the left
+  const cw = W / COLS;
+  const ch = H / ROWS;
+  const textX = (col) => (col - 1) * cw;
+  const textY = (row) => H - (row - 1) * ch;
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, W, H);
+
+  let pen = PEN[1];
+  let cur = null;   // {x, y}
+
+  for (const op of sc.ops) {
+    switch (op.op) {
+      case "pen":
+        pen = PEN[op.pen] || PEN[1];
+        break;
+
+      case "move":
+        cur = { x: toX(op.x), y: toY(op.y) };
+        break;
+
+      case "draw":
+        if (!cur) { cur = { x: toX(op.x), y: toY(op.y) }; break; }
+        ctx.strokeStyle = pen.ink;
+        ctx.lineWidth = pen.w;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(cur.x, cur.y);
+        ctx.lineTo(toX(op.x), toY(op.y));
+        ctx.stroke();
+        cur = { x: toX(op.x), y: toY(op.y) };
+        break;
+
+      case "text": {
+        ctx.fillStyle = pen.ink;
+        ctx.font = "600 " + Math.round(ch * 0.82) + "px ui-monospace, Menlo, Consolas, monospace";
+        ctx.textBaseline = "alphabetic";
+        const s = String(op.text).replace(/\s+$/, "");
+        ctx.fillText(s, textX(op.col), textY(op.row));
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  // frame so the paper edge is visible on white
+  ctx.strokeStyle = "rgba(0,0,0,.14)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+
+  updateMeta(sc);
+}
+
+function updateMeta(sc) {
+  const m = sc.meta || {};
+  document.getElementById("mTitle").textContent = (m.title || "").trim() || m.root || "—";
+  document.getElementById("mUnits").textContent = m.units || "—";
+  document.getElementById("mEqp").textContent = (m.ieqp || 0) + " 개";
+  document.getElementById("mRay").textContent = m.iray ? "포함" : "없음";
+  document.getElementById("mMag").textContent =
+    m.magnetic_lens ? (m.axial_flux ? "축상 자속밀도" : "자기 등전위선") : "없음";
+  document.getElementById("mOps").textContent = sc.ops.length.toLocaleString() + " 개";
+  document.getElementById("console").textContent =
+    (m.console || []).join("\n").trim() || "(로그 없음)";
+}
+
+// ---------------------------------------------------------------------
+// loading
+// ---------------------------------------------------------------------
+async function loadScene(url) {
+  const err = document.getElementById("err");
+  err.textContent = "";
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status + " — " + url);
+    render(await res.json());
+  } catch (e) {
+    err.textContent = "장면을 불러오지 못했습니다: " + e.message;
+  }
+}
+
+document.getElementById("sceneSel").addEventListener("change", (e) => {
+  loadScene(e.target.value);
+});
+document.getElementById("rerender").addEventListener("click", () => {
+  if (scene) render(scene);
+});
+document.getElementById("savePng").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.download = "sourcep-plot.png";
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+});
+document.getElementById("pick").addEventListener("click", () => {
+  const inp = document.createElement("input");
+  inp.type = "file";
+  inp.accept = ".json,application/json";
+  inp.onchange = () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    const rd = new FileReader();
+    rd.onload = () => {
+      try { render(JSON.parse(rd.result)); }
+      catch (e) { document.getElementById("err").textContent = "JSON 오류: " + e.message; }
+    };
+    rd.readAsText(f);
+  };
+  inp.click();
+});
+
+// drag & drop a scene.json
+const drop = document.getElementById("drop");
+["dragenter", "dragover"].forEach((ev) =>
+  window.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("on"); }));
+["dragleave", "drop"].forEach((ev) =>
+  window.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("on"); }));
+window.addEventListener("drop", (e) => {
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => {
+    try { render(JSON.parse(rd.result)); }
+    catch (err) { document.getElementById("err").textContent = "JSON 오류: " + err.message; }
+  };
+  rd.readAsText(f);
+});
+
+loadScene("scenes/example1.json");
+</script>
+</body>
+</html>

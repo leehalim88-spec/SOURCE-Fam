@@ -7,3 +7,6 @@ __pycache__/
 
 # ...except the golden reference outputs used by verify_examples.py
 !expected/*.opt
+
+# ...and the example trajectory files, needed by verify_sourcep.py
+!examples/*.ray
