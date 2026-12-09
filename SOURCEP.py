@@ -3687,12 +3687,114 @@ def find_projects():
     return out
 
 
+def _collect_extension(top, extension, max_depth):
+    """Return every file with `extension` under `top`, at most max_depth deep.
+
+    ``_scan_dir`` only reports *usable* projects; this reports what is
+    actually there, which is what a "nothing found" explanation needs.
+    """
+    found = []
+    queue = [(top, 0)]
+    while queue:
+        d, depth = queue.pop(0)
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            full = os.path.join(d, name)
+            if os.path.isdir(full):
+                if depth >= max_depth:
+                    continue
+                if name.startswith(".") or name in _SKIP_DIRS:
+                    continue
+                queue.append((full, depth + 1))
+            elif name.lower().endswith(extension):
+                found.append(full)
+    return found
+
+
+def _searched_folders():
+    here = os.path.dirname(os.path.abspath(__file__))
+    cwd = os.getcwd()
+    out = []
+    for d in (cwd, here):
+        d = os.path.normpath(d)
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def explain_missing_project(stream=sys.stdout):
+    """Say what is missing, instead of only that something is.
+
+    "No project found" is not much help when the operator has been
+    collecting data files: the usual cause is a folder full of .dat files
+    with no matching .pot beside them, because the .pot is calculated by
+    SOURCEV rather than supplied.  Name those files so the reason is
+    obvious at a glance.
+    """
+    stream.write("SOURCEP: no usable project was found.\n\n")
+
+    stream.write("A project is two files with the same name in one folder:\n")
+    stream.write("    <root>.dat   the input data       (you write this)\n")
+    stream.write("    <root>.pot   the potentials       (SOURCEV makes it)\n\n")
+
+    folders = _searched_folders()
+    stream.write("Searched:\n")
+    for d in folders:
+        stream.write("    %s\n" % d)
+    stream.write("\n")
+
+    dat_files = []
+    for d in folders:
+        dat_files.extend(_collect_extension(d, ".dat", 3))
+
+    # the same file can be reached from more than one folder
+    seen = set()
+    unique = []
+    for path in dat_files:
+        key = os.path.realpath(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+
+    if not unique:
+        stream.write("No .dat file was found in the folders above.\n")
+        stream.write("Put your data files beside this script, or name one:\n")
+        stream.write("    python SOURCEP.py <root>\n")
+        return
+
+    stream.write("Found these .dat files:\n")
+    for path in unique:
+        stem = path[:-4]
+        has_pot = os.path.isfile(stem + ".pot")
+        stream.write("    %s  %s\n"
+                     % (path, "" if has_pot else "  <- no matching .pot"))
+    stream.write("\n")
+
+    lonely = [p for p in unique if not os.path.isfile(p[:-4] + ".pot")]
+    if lonely:
+        stream.write("The .pot file is missing, and that is the whole "
+                     "problem:\n")
+        stream.write("SOURCEP plots the potentials, which SOURCEV calculates "
+                     "from\n")
+        stream.write("the .dat and writes out as <root>.pot.\n\n")
+        stream.write("So run SOURCEV (or the Python port) on the same "
+                     "project first:\n")
+        stream.write("    python SOURCEV.py %s\n"
+                     % (lonely[0][:-4],))
+        stream.write("\nThen plot it:\n")
+        stream.write("    python SOURCEP.py %s\n" % (lonely[0][:-4],))
+    else:
+        stream.write("A .pot file exists, so name the project explicitly:\n")
+        stream.write("    python SOURCEP.py <root>\n")
+
+
 def list_projects():
     projects = find_projects()
     if not projects:
-        sys.stdout.write("No project found.\n")
-        sys.stdout.write(
-            "A project needs <root>.dat and <root>.pot in the same folder.\n")
+        explain_missing_project()
         return 1
 
     sys.stdout.write("Projects that can be used:\n")
