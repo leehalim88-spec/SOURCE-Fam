@@ -2738,20 +2738,25 @@ USAGE = """\
 SOURCEP - plot the equipotentials and trajectories of a source
 
 usage:
-  python3 SOURCEP.py <root> [options]
+  python3 SOURCEP.py [<root>] [options]
 
-The argument <root> is the project name without a file extension, not a
-file name.  SOURCEP reads <root>.dat and <root>.pot, and picks up
-<root>.eqp and <root>.ray when they exist:
+With no <root>, SOURCEP looks for a usable project automatically and uses
+it, so plain `python3 SOURCEP.py` is enough to see the bundled example.
 
-  dat   input data         (required)
-  pot   computed potentials (required)
+<root> is the project name without a file extension, not a file name.
+SOURCEP reads <root>.dat and <root>.pot, and picks up <root>.eqp and
+<root>.ray when they exist:
+
+  dat   input data           (required)
+  pot   computed potentials  (required)
   eqp   equipotential values (optional)
-  ray   trajectories        (optional)
+  ray   trajectories         (optional)
 
-So for the bundled example in examples/ use:
+examples:
 
-  python3 SOURCEP.py examples/example1
+  python3 SOURCEP.py                         use the bundled example
+  python3 SOURCEP.py examples/example1       a named project
+  python3 SOURCEP.py examples/example1 --scene out.json
 
 options:
   --scene FILE   also write a drawing for viewer.html
@@ -2761,12 +2766,86 @@ options:
                  ENTER at the prompt would accept)
   --rcen R       centre of the plot in r, in the data units
   --scale S      plot scale, overriding both the z and r scale
+  --list         list the projects that can be found, then stop
   -h, --help     show this message
 """
 
 
 def print_usage(stream):
     stream.write(USAGE)
+
+
+# where to look for a project when no name is given: the current
+# directory, an examples/ subdirectory, and the same two relative to the
+# script itself, so it works from any working directory.
+def find_projects():
+    """Return [(root, dat_path)] for every usable project.
+
+    Order matters: the current directory is searched first, then its
+    examples/ subdirectory, then the same two next to this script.  The
+    first entry is therefore the best default, and a project that sits in
+    the current directory always wins over the bundled copy of it.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    cwd = os.getcwd()
+
+    dirs = []
+    for base in (cwd, here):
+        for sub in ("", "examples"):
+            d = os.path.normpath(os.path.join(base, sub) if sub else base)
+            if d not in dirs and os.path.isdir(d):
+                dirs.append(d)
+
+    out = []
+    used = set()
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".dat"):
+                continue
+            stem = name[:-4]
+            dat = os.path.join(d, name)
+            pot = os.path.join(d, stem + ".pot")
+            if not (os.path.isfile(dat) and os.path.isfile(pot)):
+                continue
+
+            # the same project can be reached through more than one of the
+            # searched directories; keep only the first sighting
+            key = os.path.realpath(dat)
+            if key in used:
+                continue
+            used.add(key)
+
+            # keep the printed command short: a project in the current
+            # directory is just its stem, anything else is relative to it
+            if d == cwd:
+                root = stem
+            else:
+                root = os.path.relpath(os.path.join(d, stem), cwd)
+                if root.startswith(os.pardir + os.sep) or root == os.pardir:
+                    root = os.path.join(d, stem)
+
+            out.append((root, dat))
+
+    return out
+
+
+def list_projects():
+    projects = find_projects()
+    if not projects:
+        sys.stdout.write("No project found.\n")
+        sys.stdout.write(
+            "A project needs <root>.dat and <root>.pot in the same folder.\n")
+        return 1
+
+    sys.stdout.write("Projects that can be used:\n")
+    for root, _ in projects:
+        sys.stdout.write("  %s\n" % root)
+    sys.stdout.write("\nPick one with:  python3 SOURCEP.py <root>\n")
+    return 0
 
 
 def main(argv):
@@ -2782,6 +2861,8 @@ def main(argv):
         if arg in ('-h', '--help'):
             print_usage(sys.stdout)
             return 0
+        elif arg == '--list':
+            return list_projects()
         elif arg == '--scene' and i + 1 < len(argv):
             scene_path = argv[i + 1]
             i += 2
@@ -2819,9 +2900,32 @@ def main(argv):
             return 2
 
     if root is None:
-        sys.stderr.write("SOURCEP: no project name given\n\n")
-        print_usage(sys.stderr)
-        return 2
+        # No name given: use the project that is present rather than
+        # refusing to run.  This is the case that used to stop with a
+        # usage screen.
+        projects = find_projects()
+        if not projects:
+            sys.stderr.write(
+                "SOURCEP: no project found.\n"
+                "        A project needs <root>.dat and <root>.pot in the\n"
+                "        same folder.  Put them in this folder, or name one:\n"
+                "            python3 SOURCEP.py <root>\n\n")
+            print_usage(sys.stderr)
+            return 2
+
+        if len(projects) == 1:
+            root = projects[0][0]
+            sys.stdout.write("Using project %s\n" % root)
+        else:
+            # several candidates: use the first but say which, so the run
+            # is never a mystery
+            root = projects[0][0]
+            sys.stdout.write("Using project %s\n" % root)
+            sys.stdout.write("  (others available:")
+            for name, _ in projects[1:]:
+                sys.stdout.write(" %s" % name)
+            sys.stdout.write(")\n")
+            sys.stdout.write("  pick one with:  python3 SOURCEP.py <root>\n")
 
     # A very common mistake is passing a file name.  Say so plainly
     # instead of reporting that "<root>.dat.dat" cannot be opened.
