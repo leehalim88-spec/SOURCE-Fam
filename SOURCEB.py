@@ -1881,8 +1881,21 @@ def _scan_dir(top, cwd, max_depth, out, used):
             out.append((_project_label(stem, cwd), full))
 
 
+def _script_dir():
+    """The folder holding this script.
+
+    ``__file__`` is absent when the code is fed to exec() by a host such as
+    some editors, so fall back to the working directory rather than raising
+    a NameError on the way to the file dialog.
+    """
+    path = globals().get("__file__")
+    if not path:
+        return os.getcwd()
+    return os.path.dirname(os.path.abspath(path))
+
+
 def _searched_folders():
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = _script_dir()
     cwd = os.getcwd()
     out = []
     for d in (cwd, here):
@@ -2054,7 +2067,7 @@ def resolve_project(name):
 
     # a bare name that is not beside the current directory, but is beside
     # the script, is the usual case when started from an editor
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = _script_dir()
     candidate = os.path.join(here, s)
     if all(os.path.isfile(candidate + "." + e) for e in _REQUIRED):
         return candidate
@@ -2064,54 +2077,127 @@ def resolve_project(name):
     return s
 
 
-def ask_for_project():
-    """Ask which project to compute, since none could be found.
+def _in_idle():
+    """True when started by IDLE's Run Module, which has no console."""
+    return type(sys.stdout).__module__.startswith("idlelib")
 
-    A file dialog is offered when one is available, because that is the
-    natural gesture when the program is started from an editor rather than
-    a console; typing the name is the fallback.
+
+def _can_type():
+    """True when there is somewhere to type an answer.
+
+    IDLE has no command line but does hand stdin to the shell window, so
+    it counts.  A program started from a pipe or from a double-clicked
+    file has nothing to read from, and must not block on input().
     """
-    sys.stdout.write(
-        "\nNo usable project was found next to this script.\n"
-        "Pick the project's .dat file, or type its name.\n\n")
+    if _in_idle():
+        return True
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        return False
 
-    # 1) a native file dialog, if this Python has one
+
+def pick_dat_file(initial=None):
+    """Show the native file dialog for the project's .dat file.
+
+    Returns the chosen path, or None when the dialog is unavailable (a
+    headless machine, or a Python built without tkinter) or the operator
+    cancels it.
+    """
     try:
         import tkinter
         from tkinter import filedialog
+    except Exception:
+        return None
 
-        win = tkinter.Tk()
-        win.withdraw()
+    # IDLE keeps a Tk root of its own.  Reusing it instead of opening a
+    # second interpreter makes the dialog a child of that window, so it
+    # comes up in front of the editor rather than behind it.
+    made_win = False
+    win = None
+    try:
+        win = tkinter._default_root
+    except Exception:
+        win = None
+
+    try:
+        if win is None:
+            win = tkinter.Tk()
+            made_win = True
+            win.withdraw()
         try:
             win.attributes("-topmost", True)
         except Exception:
             pass
-        path = filedialog.askopenfilename(
-            title="Select the project's .dat file",
-            filetypes=[("SOURCE data", "*.dat"), ("All files", "*.*")])
+        # the window has to be realised before a dialog can be raised above
+        # it, otherwise the dialog can open behind the editor
         try:
-            win.destroy()
+            win.update()
         except Exception:
             pass
-        if path:
-            return resolve_project(path)
-        # the dialog was cancelled: fall through and let them type
-    except Exception:
-        pass
 
-    # 2) typed input
+        options = {"title": "Select the project's .dat file",
+                   "parent": win,
+                   "filetypes": [("SOURCE data", "*.dat"),
+                                 ("All files", "*.*")]}
+        if initial and os.path.isdir(initial):
+            options["initialdir"] = initial
+
+        return filedialog.askopenfilename(**options) or None
+    except Exception:
+        return None
+    finally:
+        if made_win and win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+
+def _announce_project(root, projects):
+    """Say which project is being used, and name the others."""
+    sys.stdout.write("Using project %s\n" % root)
+    if len(projects) > 1:
+        sys.stdout.write("  (others available:")
+        for name, _ in projects[1:]:
+            sys.stdout.write(" %s" % name)
+        sys.stdout.write(")\n")
+        sys.stdout.write("  pick one with:  python3 SOURCEB.py <root>\n")
+
+
+def ask_for_project(initial=None):
+    """Ask which project to compute.
+
+    A file dialog is offered first, because that is the natural gesture
+    when the program is started from an editor rather than a console.
+    Typing the name is the fallback, and it is only attempted when there
+    really is somewhere to type.
+    """
+    sys.stdout.write(
+        "\nNo project has been chosen yet.\n"
+        "Pick the project's .dat file, or type its name.\n\n")
+    sys.stdout.flush()
+
+    # 1) the native file dialog
+    path = pick_dat_file(initial)
+    if path:
+        return resolve_project(path)
+
+    # 2) typed input, when a console (or IDLE's shell) is attached
+    if not _can_type():
+        return None
+
+    sys.stdout.write(
+        "No file was chosen.  Type the project name, or leave it blank "
+        "to use the bundled example.\n")
+    sys.stdout.flush()
     try:
-        typed = input("Project name or .dat file (blank to stop): ")
+        typed = input("Project name or .dat file: ")
     except (EOFError, KeyboardInterrupt):
         sys.stdout.write("\n")
         return None
 
     return resolve_project(typed)
-
-
-def _in_idle():
-    """True when started by IDLE's Run Module, which has no console."""
-    return type(sys.stdout).__module__.startswith("idlelib")
 
 
 # ----------------------------------------------------------------------
@@ -2513,34 +2599,32 @@ def main(argv):
         # No name given: use a project that is present rather than
         # refusing to run.
         projects = find_projects()
-        if projects:
+
+        if projects and not _in_idle():
+            # Straight to the one project beside the script.
             root = projects[0][0]
-            sys.stdout.write("Using project %s\n" % root)
-            if len(projects) > 1:
-                sys.stdout.write("  (others available:")
-                for name, _ in projects[1:]:
-                    sys.stdout.write(" %s" % name)
-                sys.stdout.write(")\n")
-                sys.stdout.write(
-                    "  pick one with:  python3 SOURCEB.py <root>\n")
-        elif _in_idle() or not sys.stdin.isatty():
-            # Started from an editor such as IDLE, or with no console to
-            # type into: use the example carried in this file instead of
-            # stopping, since there is nothing to ask.
-            root = _unpack_demo()
-            sys.stdout.write(
-                "No project beside this script, so the bundled example is "
-                "being used.\n")
-            sys.stdout.write("  (use --list to see projects, or name one)\n")
-        else:
-            # A console is available, so ask which project to use.  The
-            # bundled example stays as a fallback when nothing is chosen.
+            _announce_project(root, projects)
+        elif _can_type():
+            # From IDLE (or a console with nothing found) the operator's
+            # own data is usually nowhere near this script, so ask: this
+            # is the only route that opens the .dat file dialog.
             root = ask_for_project()
+            if root is None and projects:
+                root = projects[0][0]
+                _announce_project(root, projects)
             if root is None:
                 root = _unpack_demo()
                 sys.stdout.write(
                     "\nNothing chosen, so the bundled example is being "
                     "used.\n")
+        else:
+            # No console and no dialog: use the example carried in this
+            # file rather than stopping, since there is nothing to ask.
+            root = _unpack_demo()
+            sys.stdout.write(
+                "No project beside this script, so the bundled example is "
+                "being used.\n")
+            sys.stdout.write("  (use --list to see projects, or name one)\n")
 
     # A very common mistake is passing a file name.  Say so plainly
     # instead of reporting that "<root>.dat.dat" cannot be opened.
