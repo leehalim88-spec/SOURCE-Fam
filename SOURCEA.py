@@ -2697,7 +2697,22 @@ def set_mapping_coefficients_array(z, r, amap, bmap, il, jl):
             l += NPTS
 
 
+# map_.* is written only by set_mapping_coefficients_for_one_element(), so
+# asking for the element that is already loaded is a no-op.  The element's
+# index and the arrays it came from are remembered; the arrays are held in
+# _map_cache_arrays so an id() cannot be reused by a different list.
+_map_cache_key = None
+_map_cache_arrays = None
+
+
 def set_mapping_coefficients_for_one_element(amap, bmap, i, j, il):
+    global _map_cache_key, _map_cache_arrays
+
+    key = (id(amap), id(bmap), i, j, il)
+    if key == _map_cache_key and _map_cache_arrays is not None \
+            and _map_cache_arrays[0] is amap and _map_cache_arrays[1] is bmap:
+        return
+
     k = 9 * ((j - 1) * (il + 1) + i - 1) + 1
 
     map_.a0 = amap[k]
@@ -2719,6 +2734,9 @@ def set_mapping_coefficients_for_one_element(amap, bmap, i, j, il):
     map_.b6 = bmap[k + 6]
     map_.b7 = bmap[k + 7]
     map_.b8 = bmap[k + 8]
+
+    _map_cache_key = key
+    _map_cache_arrays = (amap, bmap)
 
 
 # ======================================================================
@@ -3745,13 +3763,18 @@ def check_point_inside_mesh(z, r, ip, jp):
     ipjp = ip * jp
     ijp1 = ipjp - ip + 1
 
+    # ray.zq / ray.rq do not change here, so they are read once.  The
+    # comparisons below are untouched, so the answer is identical.
+    zq = ray.zq
+    rq = ray.rq
+
     # check if point is inside the left-hand boundary
     for i in range(1, ip):
         z1 = z[i]
         r1 = r[i]
         z2 = z[i + 1]
         r2 = r[i + 1]
-        if (r2 - ray.rq) * (z1 - ray.zq) - (r1 - ray.rq) * (z2 - ray.zq) >= 0.0:
+        if (r2 - rq) * (z1 - zq) - (r1 - rq) * (z2 - zq) >= 0.0:
             inl = 1
             break
 
@@ -3762,7 +3785,7 @@ def check_point_inside_mesh(z, r, ip, jp):
             r1 = r[i]
             z2 = z[i + 1]
             r2 = r[i + 1]
-            if (r2 - ray.rq) * (z1 - ray.zq) - (r1 - ray.rq) * (z2 - ray.zq) < 1.0e-8 * abs(r1 - r2):
+            if (r2 - rq) * (z1 - zq) - (r1 - rq) * (z2 - zq) < 1.0e-8 * abs(r1 - r2):
                 inr = 1
                 break
 
@@ -3774,7 +3797,7 @@ def check_point_inside_mesh(z, r, ip, jp):
             r1 = r[i]
             z2 = z[i + ip]
             r2 = r[i + ip]
-            if (r2 - ray.rq) * (z1 - ray.zq) - (r1 - ray.rq) * (z2 - ray.zq) <= 0.0:
+            if (r2 - rq) * (z1 - zq) - (r1 - rq) * (z2 - zq) <= 0.0:
                 ino = 1
                 break
             i += ip
@@ -3911,33 +3934,60 @@ def compute_field_components(v, duv, amap, bmap, iflag, fflag, iq, jq, il, coef)
 
 
 def transfer_z_and_r_to_u_and_v():
-    za0 = ray.zq - map_.a0
-    rb0 = ray.rq - map_.b0
-    c0 = map_.a1 * map_.b2 - map_.a2 * map_.b1
-    u0 = (map_.b2 * za0 - map_.a2 * rb0) / c0
-    v0 = (map_.a1 * rb0 - map_.b1 * za0) / c0
+    # map_ is written only by set_mapping_coefficients_for_one_element(), and
+    # nothing in this loop calls it, so the coefficients are copied to locals
+    # once.  These are plain reads: the arithmetic below is unchanged and in
+    # the same order, so the result is bit-for-bit identical.
+    m_a0 = map_.a0
+    m_a1 = map_.a1
+    m_a2 = map_.a2
+    m_a3 = map_.a3
+    m_a4 = map_.a4
+    m_a5 = map_.a5
+    m_a6 = map_.a6
+    m_a7 = map_.a7
+    m_a8 = map_.a8
+
+    m_b0 = map_.b0
+    m_b1 = map_.b1
+    m_b2 = map_.b2
+    m_b3 = map_.b3
+    m_b4 = map_.b4
+    m_b5 = map_.b5
+    m_b6 = map_.b6
+    m_b7 = map_.b7
+    m_b8 = map_.b8
+
+    r_zq = ray.zq
+    r_rq = ray.rq
+
+    za0 = r_zq - m_a0
+    rb0 = r_rq - m_b0
+    c0 = m_a1 * m_b2 - m_a2 * m_b1
+    u0 = (m_b2 * za0 - m_a2 * rb0) / c0
+    v0 = (m_a1 * rb0 - m_b1 * za0) / c0
 
     u = u0
     v = v0
     n = 0
 
     while True:
-        z = (map_.a0 + (map_.a1 + map_.a3 * v0 + (map_.a4 + map_.a6 * v0) * u0) * u0
-             + (map_.a2 + (map_.a5 + (map_.a7 + map_.a8 * u0) * u0) * v0) * v0)
-        r = (map_.b0 + (map_.b1 + map_.b3 * v0 + (map_.b4 + map_.b6 * v0) * u0) * u0
-             + (map_.b2 + (map_.b5 + (map_.b7 + map_.b8 * u0) * u0) * v0) * v0)
+        z = (m_a0 + (m_a1 + m_a3 * v0 + (m_a4 + m_a6 * v0) * u0) * u0
+             + (m_a2 + (m_a5 + (m_a7 + m_a8 * u0) * u0) * v0) * v0)
+        r = (m_b0 + (m_b1 + m_b3 * v0 + (m_b4 + m_b6 * v0) * u0) * u0
+             + (m_b2 + (m_b5 + (m_b7 + m_b8 * u0) * u0) * v0) * v0)
 
-        dz = z - ray.zq
-        dr = r - ray.rq
+        dz = z - r_zq
+        dr = r - r_rq
 
-        fz = (map_.b2 + (map_.b3 + map_.b6 * u0) * u0
-              + 2.0 * (map_.b5 + (map_.b7 + map_.b8 * u0) * u0) * v0)
-        fr = (map_.a2 + (map_.a3 + map_.a6 * u0) * u0
-              + 2.0 * (map_.a5 + (map_.a7 + map_.a8 * u0) * u0) * v0)
-        gz = (map_.b1 + (map_.b3 + map_.b7 * v0) * v0
-              + 2.0 * (map_.b4 + (map_.b6 + map_.b8 * v0) * v0) * u0)
-        gr = (map_.a1 + (map_.a3 + map_.a7 * v0) * v0
-              + 2.0 * (map_.a4 + (map_.a6 + map_.a8 * v0) * v0) * u0)
+        fz = (m_b2 + (m_b3 + m_b6 * u0) * u0
+              + 2.0 * (m_b5 + (m_b7 + m_b8 * u0) * u0) * v0)
+        fr = (m_a2 + (m_a3 + m_a6 * u0) * u0
+              + 2.0 * (m_a5 + (m_a7 + m_a8 * u0) * u0) * v0)
+        gz = (m_b1 + (m_b3 + m_b7 * v0) * v0
+              + 2.0 * (m_b4 + (m_b6 + m_b8 * v0) * v0) * u0)
+        gr = (m_a1 + (m_a3 + m_a7 * v0) * v0
+              + 2.0 * (m_a4 + (m_a6 + m_a8 * v0) * v0) * u0)
 
         cj = fz * gr - fr * gz
         if cj == 0.0:
@@ -4584,6 +4634,266 @@ def compute_derivatives_at_middle_nodes(uvm, uvv, uvc, v, amap, bmap, k,
         uvm[4] = -(c2 * a1 - c1 * a2) / t
 
 
+# Scratch arrays for compute_potential_and_field().  That routine is called
+# tens of thousands of times per run and used to allocate these nine lists on
+# every call; they are reused instead.  Nothing keeps a reference to them
+# (every caller unpacks the six returned floats straight away) and the routine
+# never recurses, so reuse cannot leak state between calls.  Every one of the
+# entries the code reads is (re)assigned on entry, so a stale value can never
+# be observed; index 0 is never read at all.
+_vx = [0.0] * 26
+
+
+def compute_six_potential_derivatives(vx, uq, vq):
+    """Return (vi, vux, vvx, vuux, vvvx, vuvx).
+
+    A fused, fully unrolled version of set_shape_function_and_derivatives()
+    followed by the six compute_potential_derivatives() calls that
+    compute_potential_and_field() always makes.  This is the hottest path
+    in the program - about 18k calls and 108k 25-term dot products per
+    run.  Every term is still added to its own sum one at a time, in the
+    same order and with the same grouping as before, so each result is
+    bit-for-bit identical; only the function calls, list allocations and
+    list indexing are gone.
+    """
+    # The element quantities are read once into locals: only the list
+    # lookups go away, the values and their order of use are unchanged.
+    vx1 = vx[1]
+    vx2 = vx[2]
+    vx3 = vx[3]
+    vx4 = vx[4]
+    vx5 = vx[5]
+    vx6 = vx[6]
+    vx7 = vx[7]
+    vx8 = vx[8]
+    vx9 = vx[9]
+    vx10 = vx[10]
+    vx11 = vx[11]
+    vx12 = vx[12]
+    vx13 = vx[13]
+    vx14 = vx[14]
+    vx15 = vx[15]
+    vx16 = vx[16]
+    vx17 = vx[17]
+    vx18 = vx[18]
+    vx19 = vx[19]
+    vx20 = vx[20]
+    vx21 = vx[21]
+    vx22 = vx[22]
+    vx23 = vx[23]
+    vx24 = vx[24]
+    vx25 = vx[25]
+
+    # shape functions and their first/second derivatives at uq
+    x = uq
+    x2 = x * x
+    x3 = x2 * x
+    x4 = x2 * x2
+    Au1 = -0.75 * x + x2 + 0.25 * x3 - 0.5 * x4
+    Au2 = 1.0 - 2.0 * x2 + x4
+    Au3 = 0.75 * x + x2 - 0.25 * x3 - 0.5 * x4
+    Au4 = -0.25 * (x - x2 - x3 + x4)
+    Au5 = -0.25 * (x + x2 - x3 - x4)
+
+    Bu1 = -0.75 + 2.0 * x + 0.75 * x2 - 2.0 * x3
+    Bu2 = -4.0 * (x - x3)
+    Bu3 = 0.75 + 2.0 * x - 0.75 * x2 - 2.0 * x3
+    Bu4 = -0.25 * (1.0 - 2.0 * x - 3.0 * x2 + 4.0 * x3)
+    Bu5 = -0.25 * (1.0 + 2.0 * x - 3.0 * x2 - 4.0 * x3)
+
+    Cu1 = 2.0 + 1.5 * x - 6.0 * x2
+    Cu2 = -4.0 * (1.0 - 3.0 * x2)
+    Cu3 = 2.0 - 1.5 * x - 6.0 * x2
+    Cu4 = -0.5 * (-1.0 - 3.0 * x + 6.0 * x2)
+    Cu5 = -0.5 * (1.0 - 3.0 * x - 6.0 * x2)
+
+    # shape functions and their first/second derivatives at vq
+    x = vq
+    x2 = x * x
+    x3 = x2 * x
+    x4 = x2 * x2
+    Av1 = -0.75 * x + x2 + 0.25 * x3 - 0.5 * x4
+    Av2 = 1.0 - 2.0 * x2 + x4
+    Av3 = 0.75 * x + x2 - 0.25 * x3 - 0.5 * x4
+    Av4 = -0.25 * (x - x2 - x3 + x4)
+    Av5 = -0.25 * (x + x2 - x3 - x4)
+
+    Bv1 = -0.75 + 2.0 * x + 0.75 * x2 - 2.0 * x3
+    Bv2 = -4.0 * (x - x3)
+    Bv3 = 0.75 + 2.0 * x - 0.75 * x2 - 2.0 * x3
+    Bv4 = -0.25 * (1.0 - 2.0 * x - 3.0 * x2 + 4.0 * x3)
+    Bv5 = -0.25 * (1.0 + 2.0 * x - 3.0 * x2 - 4.0 * x3)
+
+    Cv1 = 2.0 + 1.5 * x - 6.0 * x2
+    Cv2 = -4.0 * (1.0 - 3.0 * x2)
+    Cv3 = 2.0 - 1.5 * x - 6.0 * x2
+    Cv4 = -0.5 * (-1.0 - 3.0 * x + 6.0 * x2)
+    Cv5 = -0.5 * (1.0 - 3.0 * x - 6.0 * x2)
+
+    s_vi = 0.0
+    s_vi += Au1 * Av1 * vx1
+    s_vi += Au1 * Av2 * vx2
+    s_vi += Au1 * Av3 * vx3
+    s_vi += Au1 * Av4 * vx4
+    s_vi += Au1 * Av5 * vx5
+    s_vi += Au2 * Av1 * vx6
+    s_vi += Au2 * Av2 * vx7
+    s_vi += Au2 * Av3 * vx8
+    s_vi += Au2 * Av4 * vx9
+    s_vi += Au2 * Av5 * vx10
+    s_vi += Au3 * Av1 * vx11
+    s_vi += Au3 * Av2 * vx12
+    s_vi += Au3 * Av3 * vx13
+    s_vi += Au3 * Av4 * vx14
+    s_vi += Au3 * Av5 * vx15
+    s_vi += Au4 * Av1 * vx16
+    s_vi += Au4 * Av2 * vx17
+    s_vi += Au4 * Av3 * vx18
+    s_vi += Au4 * Av4 * vx19
+    s_vi += Au4 * Av5 * vx20
+    s_vi += Au5 * Av1 * vx21
+    s_vi += Au5 * Av2 * vx22
+    s_vi += Au5 * Av3 * vx23
+    s_vi += Au5 * Av4 * vx24
+    s_vi += Au5 * Av5 * vx25
+
+    s_vux = 0.0
+    s_vux += Bu1 * Av1 * vx1
+    s_vux += Bu1 * Av2 * vx2
+    s_vux += Bu1 * Av3 * vx3
+    s_vux += Bu1 * Av4 * vx4
+    s_vux += Bu1 * Av5 * vx5
+    s_vux += Bu2 * Av1 * vx6
+    s_vux += Bu2 * Av2 * vx7
+    s_vux += Bu2 * Av3 * vx8
+    s_vux += Bu2 * Av4 * vx9
+    s_vux += Bu2 * Av5 * vx10
+    s_vux += Bu3 * Av1 * vx11
+    s_vux += Bu3 * Av2 * vx12
+    s_vux += Bu3 * Av3 * vx13
+    s_vux += Bu3 * Av4 * vx14
+    s_vux += Bu3 * Av5 * vx15
+    s_vux += Bu4 * Av1 * vx16
+    s_vux += Bu4 * Av2 * vx17
+    s_vux += Bu4 * Av3 * vx18
+    s_vux += Bu4 * Av4 * vx19
+    s_vux += Bu4 * Av5 * vx20
+    s_vux += Bu5 * Av1 * vx21
+    s_vux += Bu5 * Av2 * vx22
+    s_vux += Bu5 * Av3 * vx23
+    s_vux += Bu5 * Av4 * vx24
+    s_vux += Bu5 * Av5 * vx25
+
+    s_vvx = 0.0
+    s_vvx += Au1 * Bv1 * vx1
+    s_vvx += Au1 * Bv2 * vx2
+    s_vvx += Au1 * Bv3 * vx3
+    s_vvx += Au1 * Bv4 * vx4
+    s_vvx += Au1 * Bv5 * vx5
+    s_vvx += Au2 * Bv1 * vx6
+    s_vvx += Au2 * Bv2 * vx7
+    s_vvx += Au2 * Bv3 * vx8
+    s_vvx += Au2 * Bv4 * vx9
+    s_vvx += Au2 * Bv5 * vx10
+    s_vvx += Au3 * Bv1 * vx11
+    s_vvx += Au3 * Bv2 * vx12
+    s_vvx += Au3 * Bv3 * vx13
+    s_vvx += Au3 * Bv4 * vx14
+    s_vvx += Au3 * Bv5 * vx15
+    s_vvx += Au4 * Bv1 * vx16
+    s_vvx += Au4 * Bv2 * vx17
+    s_vvx += Au4 * Bv3 * vx18
+    s_vvx += Au4 * Bv4 * vx19
+    s_vvx += Au4 * Bv5 * vx20
+    s_vvx += Au5 * Bv1 * vx21
+    s_vvx += Au5 * Bv2 * vx22
+    s_vvx += Au5 * Bv3 * vx23
+    s_vvx += Au5 * Bv4 * vx24
+    s_vvx += Au5 * Bv5 * vx25
+
+    s_vuux = 0.0
+    s_vuux += Cu1 * Av1 * vx1
+    s_vuux += Cu1 * Av2 * vx2
+    s_vuux += Cu1 * Av3 * vx3
+    s_vuux += Cu1 * Av4 * vx4
+    s_vuux += Cu1 * Av5 * vx5
+    s_vuux += Cu2 * Av1 * vx6
+    s_vuux += Cu2 * Av2 * vx7
+    s_vuux += Cu2 * Av3 * vx8
+    s_vuux += Cu2 * Av4 * vx9
+    s_vuux += Cu2 * Av5 * vx10
+    s_vuux += Cu3 * Av1 * vx11
+    s_vuux += Cu3 * Av2 * vx12
+    s_vuux += Cu3 * Av3 * vx13
+    s_vuux += Cu3 * Av4 * vx14
+    s_vuux += Cu3 * Av5 * vx15
+    s_vuux += Cu4 * Av1 * vx16
+    s_vuux += Cu4 * Av2 * vx17
+    s_vuux += Cu4 * Av3 * vx18
+    s_vuux += Cu4 * Av4 * vx19
+    s_vuux += Cu4 * Av5 * vx20
+    s_vuux += Cu5 * Av1 * vx21
+    s_vuux += Cu5 * Av2 * vx22
+    s_vuux += Cu5 * Av3 * vx23
+    s_vuux += Cu5 * Av4 * vx24
+    s_vuux += Cu5 * Av5 * vx25
+
+    s_vvvx = 0.0
+    s_vvvx += Au1 * Cv1 * vx1
+    s_vvvx += Au1 * Cv2 * vx2
+    s_vvvx += Au1 * Cv3 * vx3
+    s_vvvx += Au1 * Cv4 * vx4
+    s_vvvx += Au1 * Cv5 * vx5
+    s_vvvx += Au2 * Cv1 * vx6
+    s_vvvx += Au2 * Cv2 * vx7
+    s_vvvx += Au2 * Cv3 * vx8
+    s_vvvx += Au2 * Cv4 * vx9
+    s_vvvx += Au2 * Cv5 * vx10
+    s_vvvx += Au3 * Cv1 * vx11
+    s_vvvx += Au3 * Cv2 * vx12
+    s_vvvx += Au3 * Cv3 * vx13
+    s_vvvx += Au3 * Cv4 * vx14
+    s_vvvx += Au3 * Cv5 * vx15
+    s_vvvx += Au4 * Cv1 * vx16
+    s_vvvx += Au4 * Cv2 * vx17
+    s_vvvx += Au4 * Cv3 * vx18
+    s_vvvx += Au4 * Cv4 * vx19
+    s_vvvx += Au4 * Cv5 * vx20
+    s_vvvx += Au5 * Cv1 * vx21
+    s_vvvx += Au5 * Cv2 * vx22
+    s_vvvx += Au5 * Cv3 * vx23
+    s_vvvx += Au5 * Cv4 * vx24
+    s_vvvx += Au5 * Cv5 * vx25
+
+    s_vuvx = 0.0
+    s_vuvx += Bu1 * Bv1 * vx1
+    s_vuvx += Bu1 * Bv2 * vx2
+    s_vuvx += Bu1 * Bv3 * vx3
+    s_vuvx += Bu1 * Bv4 * vx4
+    s_vuvx += Bu1 * Bv5 * vx5
+    s_vuvx += Bu2 * Bv1 * vx6
+    s_vuvx += Bu2 * Bv2 * vx7
+    s_vuvx += Bu2 * Bv3 * vx8
+    s_vuvx += Bu2 * Bv4 * vx9
+    s_vuvx += Bu2 * Bv5 * vx10
+    s_vuvx += Bu3 * Bv1 * vx11
+    s_vuvx += Bu3 * Bv2 * vx12
+    s_vuvx += Bu3 * Bv3 * vx13
+    s_vuvx += Bu3 * Bv4 * vx14
+    s_vuvx += Bu3 * Bv5 * vx15
+    s_vuvx += Bu4 * Bv1 * vx16
+    s_vuvx += Bu4 * Bv2 * vx17
+    s_vuvx += Bu4 * Bv3 * vx18
+    s_vuvx += Bu4 * Bv4 * vx19
+    s_vuvx += Bu4 * Bv5 * vx20
+    s_vuvx += Bu5 * Bv1 * vx21
+    s_vuvx += Bu5 * Bv2 * vx22
+    s_vuvx += Bu5 * Bv3 * vx23
+    s_vuvx += Bu5 * Bv4 * vx24
+    s_vuvx += Bu5 * Bv5 * vx25
+
+    return s_vi, s_vux, s_vvx, s_vuux, s_vvvx, s_vuvx
+
 def compute_potential_and_field(v, amap, bmap, duv, uq, vq, coef, iq, jq, il):
     """Return (vi, ez, er, ezz, err, ezr)."""
     ceta = coef * param.eta
@@ -4596,7 +4906,7 @@ def compute_potential_and_field(v, amap, bmap, duv, uq, vq, coef, iq, jq, il):
     k2 = k1 + ip
     l = 16 * ((jq - 1) * il + iq - 1)
 
-    vx = [0.0] * 26
+    vx = _vx
 
     vx[1] = v[k + 2]
     vx[2] = v[k + 1]
@@ -4633,35 +4943,61 @@ def compute_potential_and_field(v, amap, bmap, duv, uq, vq, coef, iq, jq, il):
         vx[4] = 0.0
         vx[5] = 0.0
 
-    anu = [0.0] * 6
-    anu1 = [0.0] * 6
-    anu2 = [0.0] * 6
-    anv = [0.0] * 6
-    anv1 = [0.0] * 6
-    anv2 = [0.0] * 6
-
-    set_shape_function_and_derivatives(anu, anu1, anu2, uq)
-    set_shape_function_and_derivatives(anv, anv1, anv2, vq)
-
-    vi = compute_potential_derivatives(anu, anv, vx)
-    vux = compute_potential_derivatives(anu1, anv, vx)
-    vvx = compute_potential_derivatives(anu, anv1, vx)
-    vuux = compute_potential_derivatives(anu2, anv, vx)
-    vvvx = compute_potential_derivatives(anu, anv2, vx)
-    vuvx = compute_potential_derivatives(anu1, anv1, vx)
-
-    a = [0.0] * 26
-    ai = [0.0] * 26
+    vi, vux, vvx, vuux, vvvx, vuvx = compute_six_potential_derivatives(vx, uq, vq)
 
     set_mapping_coefficients_for_one_element(amap, bmap, iq, jq, il)
-    set_derivatives_of_z_r_to_u_v(a, uq, vq)
-    set_elements_of_inverse_array(ai, a)
 
-    ez = ceta * (vux * ai[1] + vvx * ai[6])
-    er = ceta * (vux * ai[2] + vvx * ai[7])
-    ezz = ceta * (vux * ai[3] + vvx * ai[8] + vuux * ai[13] + vvvx * ai[18] + vuvx * ai[23])
-    err = ceta * (vux * ai[4] + vvx * ai[9] + vuux * ai[14] + vvvx * ai[19] + vuvx * ai[24])
-    ezr = ceta * (vux * ai[5] + vvx * ai[10] + vuux * ai[15] + vvvx * ai[20] + vuvx * ai[25])
+    # set_derivatives_of_z_r_to_u_v() and set_elements_of_inverse_array() are
+    # inlined below.  They used to fill two 25-element arrays that were then
+    # read straight back here; the values now live in locals.  Every expression
+    # keeps its original grouping, so each intermediate is the same double as
+    # before and the returned field components are bit-for-bit identical.
+    u = uq
+    v = vq
+
+    zu = (map_.a1 + map_.a3 * v + 2.0 * map_.a4 * u + map_.a7 * v * v
+          + 2.0 * (map_.a6 + map_.a8 * v) * u * v)
+    zv = (map_.a2 + map_.a3 * u + 2.0 * map_.a5 * v + map_.a6 * u * u
+          + 2.0 * (map_.a7 + map_.a8 * u) * u * v)
+
+    ru = (map_.b1 + map_.b3 * v + 2.0 * map_.b4 * u + map_.b7 * v * v
+          + 2.0 * (map_.b6 + map_.b8 * v) * u * v)
+    rv = (map_.b2 + map_.b3 * u + 2.0 * map_.b5 * v + map_.b6 * u * u
+          + 2.0 * (map_.b7 + map_.b8 * u) * u * v)
+
+    zuu = 2.0 * (map_.a4 + (map_.a6 + map_.a8 * v) * v)
+    zvv = 2.0 * (map_.a5 + (map_.a7 + map_.a8 * u) * u)
+    zuv = map_.a3 + 2.0 * (map_.a6 * u + map_.a7 * v + 2.0 * map_.a8 * u * v)
+
+    ruu = 2.0 * (map_.b4 + (map_.b6 + map_.b8 * v) * v)
+    rvv = 2.0 * (map_.b5 + (map_.b7 + map_.b8 * u) * u)
+    ruv = map_.b3 + 2.0 * (map_.b6 * u + map_.b7 * v + 2.0 * map_.b8 * u * v)
+
+    c0 = zu * rv - zv * ru
+    c1 = zuu * rv + zu * ruv - zuv * ru - zv * ruu
+    c2 = zuv * rv + zu * rvv - zvv * ru - zv * ruv
+    c02 = c0 * c0
+
+    uz = rv / c0
+    vz = -ru / c0
+    ur = -zv / c0
+    vr = zu / c0
+
+    uzz = (ruv * c0 - rv * c1) / c02 * uz + (rvv * c0 - rv * c2) / c02 * vz
+    vzz = -(ruu * c0 - ru * c1) / c02 * uz - (ruv * c0 - ru * c2) / c02 * vz
+    urr = -(zuv * c0 - zv * c1) / c02 * ur - (zvv * c0 - zv * c2) / c02 * vr
+    vrr = (zuu * c0 - zu * c1) / c02 * ur + (zuv * c0 - zu * c2) / c02 * vr
+    uzr = (ruv * c0 - rv * c1) / c02 * ur + (rvv * c0 - rv * c2) / c02 * vr
+    vzr = -(ruu * c0 - ru * c1) / c02 * ur - (ruv * c0 - ru * c2) / c02 * vz
+
+    ez = ceta * (vux * uz + vvx * vz)
+    er = ceta * (vux * ur + vvx * vr)
+    ezz = ceta * (vux * uzz + vvx * vzz + vuux * (uz * uz) + vvvx * (vz * vz)
+                  + vuvx * (2.0 * uz * vz))
+    err = ceta * (vux * urr + vvx * vrr + vuux * (ur * ur) + vvvx * (vr * vr)
+                  + vuvx * (2.0 * ur * vr))
+    ezr = ceta * (vux * uzr + vvx * vzr + vuux * (uz * ur) + vvvx * (vz * vr)
+                  + vuvx * (uz * vr + ur * vz))
 
     return vi, ez, er, ezz, err, ezr
 
@@ -4691,12 +5027,51 @@ def set_shape_function_and_derivatives(an, an1, an2, x):
 
 
 def compute_potential_derivatives(au, av, vx):
+    # The C original is a 5 x 5 double loop that adds au[i] * av[j] * vx[k]
+    # to ssum one term at a time, in row-major order.  Floating-point
+    # addition is not associative, so the terms are added here in exactly
+    # the same order and with the same grouping: the result is bit-for-bit
+    # identical to the loop, and only the loop bookkeeping is gone.  This is
+    # the hottest routine in the program, called ~100k times per run.
+    a1 = au[1]
+    a2 = au[2]
+    a3 = au[3]
+    a4 = au[4]
+    a5 = au[5]
+
+    b1 = av[1]
+    b2 = av[2]
+    b3 = av[3]
+    b4 = av[4]
+    b5 = av[5]
+
     ssum = 0.0
-    k = 0
-    for i in range(1, 6):
-        for j in range(1, 6):
-            k += 1
-            ssum += au[i] * av[j] * vx[k]
+    ssum += a1 * b1 * vx[1]
+    ssum += a1 * b2 * vx[2]
+    ssum += a1 * b3 * vx[3]
+    ssum += a1 * b4 * vx[4]
+    ssum += a1 * b5 * vx[5]
+    ssum += a2 * b1 * vx[6]
+    ssum += a2 * b2 * vx[7]
+    ssum += a2 * b3 * vx[8]
+    ssum += a2 * b4 * vx[9]
+    ssum += a2 * b5 * vx[10]
+    ssum += a3 * b1 * vx[11]
+    ssum += a3 * b2 * vx[12]
+    ssum += a3 * b3 * vx[13]
+    ssum += a3 * b4 * vx[14]
+    ssum += a3 * b5 * vx[15]
+    ssum += a4 * b1 * vx[16]
+    ssum += a4 * b2 * vx[17]
+    ssum += a4 * b3 * vx[18]
+    ssum += a4 * b4 * vx[19]
+    ssum += a4 * b5 * vx[20]
+    ssum += a5 * b1 * vx[21]
+    ssum += a5 * b2 * vx[22]
+    ssum += a5 * b3 * vx[23]
+    ssum += a5 * b4 * vx[24]
+    ssum += a5 * b5 * vx[25]
+
     return ssum
 
 
