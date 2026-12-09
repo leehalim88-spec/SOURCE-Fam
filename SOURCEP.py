@@ -42,14 +42,21 @@ comparison on the bundled examples.
 
 Usage
 -----
-    python3 SOURCEP.py example1                    # write example1.scene.json
-    python3 SOURCEP.py example1 --scene out.json   # explicit scene path
-    python3 SOURCEP.py example1 --zcen 15 --scale 4 --log plot.log
+    python3 SOURCEP.py                             # use the bundled example
+    python3 SOURCEP.py examples/example1           # a named project
+    python3 SOURCEP.py examples/example1 --scene out.json
+    python3 SOURCEP.py --list                      # what can be plotted
+    python3 SOURCEP.py --help                      # full help
 
-The optional arguments replace the interactive prompts of the original
-(centre coordinates, plot scale, screen/plotter output); with no
-arguments the recommended values are accepted, which is what pressing
-ENTER at every prompt does.
+With no project name, the current directory, its ``examples/``
+subdirectory and the same two next to this script are searched for a
+project that has both a ``.dat`` and a ``.pot`` file, and the first one
+found is used.
+
+The remaining arguments replace the interactive prompts of the original
+(centre coordinates, plot scale, screen/plotter output); with none of
+them the recommended values are accepted, which is what pressing ENTER at
+every prompt does.
 """
 
 import json
@@ -2052,7 +2059,8 @@ def plot_quadrilateral(ia, ib, ja, jb, n):
     r = ele.r if n == 0 else mag.r
 
     # the C code fills plot.x / plot.y from index 1 upwards; the outline
-    # walks two opposite w=borders plus two h=borders, so allow for both
+    # consists of two edges along r and two along z, so size the arrays for
+    # the worst case of both
     px = [0.0] * (2 * (ip + ele.jp + mag.jp) + 16)
     py = [0.0] * (2 * (ip + ele.jp + mag.jp) + 16)
 
