@@ -42,6 +42,66 @@ import math
 import struct
 
 # ----------------------------------------------------------------------
+# C / IEEE-754 arithmetic helpers
+#
+# The original C++ code relies on IEEE-754 semantics: 1.0/0.0 is +inf,
+# sqrt(-1) is NaN, exp(800) is inf, pow(-2.0, 1.69) is NaN.  None of
+# these abort the program.  Python's float operators and the math module
+# raise ZeroDivisionError / ValueError / OverflowError instead, which
+# turns a recoverable numeric situation into a hard crash.
+#
+# Every helper below returns exactly the same value as the C call for
+# valid, well-defined inputs, so results stay bit-for-bit identical to
+# the reference implementation on well-formed data.
+# ----------------------------------------------------------------------
+
+
+def cdiv(a, b):
+    """C/IEEE division: a/b -> +/-inf or NaN instead of raising."""
+    try:
+        return a / b
+    except ZeroDivisionError:
+        if a != a or a == 0.0:                      # NaN/x or 0.0/0.0
+            return float('nan')
+        neg = math.copysign(1.0, a) * math.copysign(1.0, b) < 0.0
+        return float('-inf') if neg else float('inf')
+
+
+def csqrt(x):
+    """C sqrt(): square root of a negative number is NaN, not an error."""
+    try:
+        return math.sqrt(x)
+    except ValueError:
+        return float('nan')
+
+
+def cexp(x):
+    """C exp(): overflow gives +inf, underflow gives 0."""
+    try:
+        return math.exp(x)
+    except OverflowError:
+        return float('inf') if x > 0.0 else 0.0
+
+
+def cpow(a, b):
+    """C pow(): a negative base with a fractional exponent is NaN.
+
+    Python's ``**`` silently promotes that case to a complex number,
+    which would poison every later comparison, so it is mapped to NaN
+    exactly like the C library does.
+    """
+    try:
+        r = a ** b
+    except OverflowError:
+        return float('inf')
+    except ZeroDivisionError:
+        return float('inf') if a == 0.0 and b < 0.0 else float('nan')
+    if isinstance(r, complex):
+        return float('nan')
+    return r
+
+
+# ----------------------------------------------------------------------
 # global array dimensions
 # ----------------------------------------------------------------------
 
@@ -104,6 +164,7 @@ class CathodeData:
         self.num = 1
         self.kt = 40
         self.ic0 = 0
+        self.field_warning = False
 
 
 class ParametersData:
@@ -697,7 +758,7 @@ def set_default_parameters():
     param.dt = 0.33
     param.pedge = 0.99
 
-    param.sktm = math.sqrt(constant.k * cathode.tc[1] / constant.m)
+    param.sktm = csqrt(constant.k * cathode.tc[1] / constant.m)
     param.dv = param.sktm * param.sktm / param.eta
 
     lmis.h = 2.72     # heat of evaporation = 2.72 eV
@@ -1143,7 +1204,7 @@ def read_cathode_parameters():
             cathode.it[n][1] = 2 * ic1[m] - 1
             cathode.it[n][2] = 2 * ic2[m] - 1
 
-        param.sktm = math.sqrt(constant.k * cathode.tc[1] / constant.m)
+        param.sktm = csqrt(constant.k * cathode.tc[1] / constant.m)
         param.dv = param.sktm * param.sktm / param.eta
 
     # if num > 1, check if emission regions are connected
@@ -1184,7 +1245,7 @@ def read_gas_ion_emission():
         param.eta = constant.e / constant.m
         c = 2.99792458e8
         param.eps0 = param.eta / (2.0 * c * c)
-        param.sktm = math.sqrt(constant.k * cathode.tc[1] / constant.m)
+        param.sktm = csqrt(constant.k * cathode.tc[1] / constant.m)
         param.dv = param.sktm * param.sktm / param.eta
 
     dat_file.rewind()
@@ -1584,7 +1645,7 @@ def read_source_mesh_data():
             if abs(zc - zc0) < 0.05 * abs(rc):
                 if mesh.r[iaxis - 1] > abs(rc):
                     mesh.r[iaxis - 1] = abs(rc)
-                mesh.z[iaxis - 1] = (zc0 + math.sqrt(rc * rc - mesh.r[iaxis - 1] * mesh.r[iaxis - 1])
+                mesh.z[iaxis - 1] = (zc0 + csqrt(rc * rc - mesh.r[iaxis - 1] * mesh.r[iaxis - 1])
                                      * signrc)
 
     # set number of finite elements in z and r directions
@@ -1699,7 +1760,7 @@ def set_source_z_and_r_coordinates(m, n, i, j, nrow):
         z10 = mesh.z[iaxis] - rc1
         z20 = mesh.z[arrd.imax + iaxis] - rc2
         if abs(z10 - z20) < 0.001 * rc2:
-            ax = (rc2 / rc1) ** fjba
+            ax = cpow(cdiv(rc2, rc1), fjba)
 
     # set z and r coordinates at four vertices of the block
     iaa = (j - 2) * arrd.imax + i - 1
@@ -1751,9 +1812,9 @@ def set_mesh_point_coordinates(z, r, za, ra, zb, rb, zc, rc,
             u = float(jja) / fjba
         else:
             if jja == 2 * (jja // 2):
-                rx = rc1 * (ax ** float(jja))
+                rx = rc1 * cpow(ax, float(jja))
             else:
-                rx = 0.5 * rc1 * ((ax ** float(jja - 1)) + (ax ** float(jja + 1)))
+                rx = 0.5 * rc1 * (cpow(ax, float(jja - 1)) + cpow(ax, float(jja + 1)))
             u = (rx - rc1) / rc21
 
         p1x, p1y = straight_line_or_circle_arc(za, ra, zc, rc, rcb, u, -1.0)
@@ -1784,12 +1845,12 @@ def straight_line_or_circle_arc(x1, y1, x2, y2, rc, t, slt):
     ym = 0.5 * (y1 + y2)
     dx = x2 - x1
     dy = y2 - y1
-    ds = math.sqrt(dx * dx + dy * dy)
+    ds = csqrt(dx * dx + dy * dy)
     s0 = rc * rc - 0.25 * ds * ds
     if s0 < 0.0:
         error_message("Radius of curvature too small")
     else:
-        s0 = math.sqrt(s0)
+        s0 = csqrt(s0)
 
     xc = xm - signrc * slt * s0 * dy / ds
     yc = ym + signrc * slt * s0 * dx / ds
@@ -1831,7 +1892,7 @@ def set_cathode_mesh_number_iab_for_ab_computation(n, nrow):
     if rcc == 0.0:
         dz = mesh.z[nrow] - mesh.z[n1]
         dr = mesh.r[nrow] - mesh.r[n1]
-        dl = math.sqrt(dz * dz + dr * dr)
+        dl = csqrt(dz * dz + dr * dr)
         ctc = dr / dl
     else:
         dr = mesh.r[nrow] - mesh.r[n1]
@@ -1839,7 +1900,7 @@ def set_cathode_mesh_number_iab_for_ab_computation(n, nrow):
         if dz < 0.0:
             error_message("Cathode radius of curvature too small")
         else:
-            dz = math.sqrt(dz)
+            dz = csqrt(dz)
         ctc = -abs(dz / rcc) if rcc > 0.0 else abs(dz / rcc)
 
     iab = n[n1]
@@ -1848,7 +1909,7 @@ def set_cathode_mesh_number_iab_for_ab_computation(n, nrow):
         if mesh.rcz[i] == 0:
             dz = mesh.z[i + 1] - mesh.z[i]
             dr = mesh.r[i + 1] - mesh.r[i]
-            dl = math.sqrt(dz * dz + dr * dr)
+            dl = csqrt(dz * dz + dr * dr)
             ct = dr / dl
             if abs(ct - ct0) > 0.05:
                 break
@@ -2708,12 +2769,12 @@ def set_cumulative_lengths_on_cathode():
                 rm = 0.5 * (ra0 + rb0)
                 dz = zb0 - zm
                 dr = rb0 - rm
-                dl = math.sqrt(dz * dz + dr * dr)
+                dl = csqrt(dz * dz + dr * dr)
                 d0 = rc0 * rc0 - dl * dl
                 if d0 < 0.0:
                     error_message("Cathode radius of curvature too small")
                 else:
-                    d0 = math.sqrt(d0)
+                    d0 = csqrt(d0)
                 signrc = 1.0 if rc0 > 0.0 else -1.0
                 z0 = zm - d0 * dr * signrc / dl
                 r0 = rm + d0 * dz * signrc / dl
@@ -2751,7 +2812,7 @@ def set_cumulative_lengths_on_cathode():
 def calculate_line_length(x1, y1, x2, y2):
     dx = x2 - x1
     dy = y2 - y1
-    return math.sqrt(dx * dx + dy * dy)
+    return csqrt(dx * dx + dy * dy)
 
 
 def set_cathode_fields(v, ec, vc):
@@ -2762,6 +2823,12 @@ def set_cathode_fields(v, ec, vc):
 
     rci = 0.0
     z0 = r0 = 0.0
+
+    # The C original declares h1x/h2x/v1x/v2x at function scope, so when
+    # set_intersection_between_mesh_and_normal_line() finds no crossing it
+    # leaves h2x/v2x untouched and they keep the previous iteration's value.
+    h2x = 0.0
+    v2x = 0.0
 
     for i in range(ip1, cathode.it[cathode.num][1] - 1, -1):
         rc0 = cathode.rcc[i]
@@ -2787,12 +2854,12 @@ def set_cathode_fields(v, ec, vc):
             rm = 0.5 * (ra0 + rb0)
             dz = zb0 - zm
             dr = rb0 - rm
-            dl = math.sqrt(dz * dz + dr * dr)
+            dl = csqrt(dz * dz + dr * dr)
             d0 = rc0 * rc0 - dl * dl
             if d0 < 0.0:
                 error_message("Cathode radius of culvature too small")
             else:
-                d0 = math.sqrt(d0)
+                d0 = csqrt(d0)
             signrc = 1.0 if rc0 > 0.0 else -1.0
 
             z0 = zm - d0 * dr * signrc / dl
@@ -2848,7 +2915,7 @@ def set_cathode_fields(v, ec, vc):
 
                 dz = zb0 - za0
                 dr = rb0 - ra0
-                dl = math.sqrt(dz * dz + dr * dr)
+                dl = csqrt(dz * dz + dr * dr)
                 h0 = calculate_line_length(za0, ra0, zb0, zb1)
                 z0n = z01 + h0 * dr / dl
                 r0n = r01 - h0 * dz / dl
@@ -2869,8 +2936,11 @@ def set_cathode_fields(v, ec, vc):
                 z0n = z0 + rci * signrc * math.cos(alpha)
                 r0n = r0 + rci * signrc * math.sin(alpha)
 
-            h2x, v2x = set_intersection_between_mesh_and_normal_line(
+            found, h_try, v_try = set_intersection_between_mesh_and_normal_line(
                 z01, r01, z0n, r0n, v, idiode)
+            if found:
+                h2x = h_try
+                v2x = v_try
             if rc0 > 0.0:
                 h2x = calculate_line_length(z01, r01, z0n, r0n)
 
@@ -2884,18 +2954,30 @@ def set_cathode_fields(v, ec, vc):
 
             vc[ic] = vax
             if param.sym and rc0 > 0.0:
-                ec[ic] = vax * (rc0 + h) / (rc0 * h)
+                ec[ic] = cdiv(vax * (rc0 + h), rc0 * h)
             else:
-                ec[ic] = vax / h
+                ec[ic] = cdiv(vax, h)
+            if h == 0.0 and not cathode.field_warning:
+                cathode.field_warning = True
+                print("\n***** Warning - zero gap between the cathode and the first")
+                print("      mesh line at cathode point %d." % i)
+                print("      The electric field there is infinite.  Check that the")
+                print("      first two mesh lines in front of the cathode are not")
+                print("      coincident, and that the cathode radius of curvature")
+                print("      is consistent with the mesh spacing.")
             cathode.hc[ic] = h
 
             ic -= 1
 
 
 def set_intersection_between_mesh_and_normal_line(x1, y1, x2, y2, v, imesh):
-    hx = 0.0
-    vx = 0.0
+    """Return (found, hx, vx).
 
+    The C original writes through the pointers *hx/*vx only when a
+    crossing is found, and leaves them untouched otherwise.  Callers
+    therefore see the previous iteration's value on a miss, which is
+    reproduced by returning the ``found`` flag instead of a bare 0.
+    """
     for i in range(1, ele.ip):
         i1 = i + imesh
         x3 = ele.z[i1]
@@ -2906,13 +2988,14 @@ def set_intersection_between_mesh_and_normal_line(x1, y1, x2, y2, v, imesh):
             x1, y1, x2, y2, x3, y3, x4, y4)
 
         if (x3 - xc) * (x4 - xc) <= 0.0 and (y3 - yc) * (y4 - yc) <= 0.0:
-            hx = math.sqrt((x1 - xc) * (x1 - xc) + (y1 - yc) * (y1 - yc))
-            h3c = math.sqrt((x3 - xc) * (x3 - xc) + (y3 - yc) * (y3 - yc))
-            h4c = math.sqrt((x4 - xc) * (x4 - xc) + (y4 - yc) * (y4 - yc))
-            vx = v[i1] + (v[i1 + 1] - v[i1]) * h3c / (h3c + h4c) - ele.vcat
-            break
+            hx = csqrt((x1 - xc) * (x1 - xc) + (y1 - yc) * (y1 - yc))
+            h3c = csqrt((x3 - xc) * (x3 - xc) + (y3 - yc) * (y3 - yc))
+            h4c = csqrt((x4 - xc) * (x4 - xc) + (y4 - yc) * (y4 - yc))
+            vx = (v[i1] + (v[i1 + 1] - v[i1]) * cdiv(h3c, h3c + h4c)
+                  - ele.vcat)
+            return True, hx, vx
 
-    return hx, vx
+    return False, 0.0, 0.0
 
 
 def set_intersection_coordinates_between_two_lines(x1, y1, x2, y2, x3, y3, x4, y4):
@@ -2991,23 +3074,23 @@ def calculate_cathode_current_density(ec, vc, i, l):
         else:
             # cj1 - Richardson-Dushman formula
             cj1 = (cathode.a[icat] * cathode.tc[icat] * cathode.tc[icat]
-                   * math.exp(-11608.7 * cathode.w[icat] / cathode.tc[icat])
-                   * math.exp(0.4403 * math.sqrt(ec) / cathode.tc[icat]))
+                   * cexp(-11608.7 * cathode.w[icat] / cathode.tc[icat])
+                   * cexp(0.4403 * csqrt(ec) / cathode.tc[icat]))
 
             # cj2 - Fowler-Nordheim formula
             if ec < 1.0e8:
                 cj2 = 0.0
             else:
-                hem = constant.h / math.sqrt(2.0 * constant.e * constant.m)
-                lam = hem / math.sqrt(cathode.w[icat])
+                hem = constant.h / csqrt(2.0 * constant.e * constant.m)
+                lam = hem / csqrt(cathode.w[icat])
                 d0 = 0.25 * constant.e * ec / constant.pi
                 d = d0 * lam
                 ad2 = cathode.a[icat] * d * d / (constant.k * constant.k)
-                y = math.sqrt(d0 / constant.e0) / cathode.w[icat]
-                v = 1.0 - y ** 1.69
-                t = 1.0 + 0.1107 * y ** 1.33
+                y = csqrt(d0 / constant.e0) / cathode.w[icat]
+                v = 1.0 - cpow(y, 1.69)
+                t = 1.0 + 0.1107 * cpow(y, 1.33)
                 b = 2.0 * v / (3.0 * t)
-                cj2 = ad2 * math.exp(-b * constant.e * cathode.w[icat] / d)
+                cj2 = ad2 * cexp(-b * constant.e * cathode.w[icat] / d)
 
                 # temperature correction coefficient sp
                 p = constant.k * cathode.tc[icat] / d
@@ -3023,9 +3106,9 @@ def calculate_cathode_current_density(ec, vc, i, l):
             if ec <= 0.0:
                 cj3 = 0.0
             else:
-                dphi = math.sqrt(0.25 * constant.e * ec / (constant.pi * constant.e0))
-                c = (constant.h * ec * math.sqrt(constant.e)
-                     / (2.0 * constant.pi * constant.pi * math.sqrt(constant.m * dphi)))
+                dphi = csqrt(0.25 * constant.e * ec / (constant.pi * constant.e0))
+                c = (constant.h * ec * csqrt(constant.e)
+                     / (2.0 * constant.pi * constant.pi * csqrt(constant.m * dphi)))
                 q = c / (constant.k * cathode.tc[icat])
 
                 if q < 1.0e-3:
@@ -3051,29 +3134,29 @@ def calculate_cathode_current_density(ec, vc, i, l):
         b = 4.6e7
         c = 7.6e-4
         ec0 = 0.01 * ec
-        vce = param.vion - c * math.sqrt(ec0)
+        vce = param.vion - c * csqrt(ec0)
         if vce < 0.0:
             error_message("Wrong gas ion emission coefficients")
         else:
-            vce = math.sqrt(vce)
+            vce = csqrt(vce)
         vwe = (param.vion - cathode.w[icat]) / ec0
-        cjm = 1.0e4 * param.aion * math.exp(-b * math.sqrt(vce) * vwe)
+        cjm = 1.0e4 * param.aion * cexp(-b * csqrt(vce) * vwe)
         cathode.type[l] = 'I'
 
     if param.lmis == 'y':
         if ec >= 0.0:
-            cf = math.sqrt(constant.e / (4.0 * constant.pi * constant.e0))
-            q = lmis.h + param.eion * lmis.vi - lmis.w - cf * math.sqrt(ec)
+            cf = csqrt(constant.e / (4.0 * constant.pi * constant.e0))
+            q = lmis.h + param.eion * lmis.vi - lmis.w - cf * csqrt(ec)
             if q < 0.0:
                 q = 0.0
-            cjm = lmis.coef * math.exp(-constant.e * q / (constant.k * lmis.t))
+            cjm = lmis.coef * cexp(-constant.e * q / (constant.k * lmis.t))
         else:
             cjm = 0.0
         cathode.type[l] = 'L'
 
     # space charge limited cathode current density (Child's law)
-    cj0 = (4.0 * constant.e0 * math.sqrt(2.0 * param.eta) * vc * math.sqrt(vc)
-           / (9.0 * cathode.hc[l] * cathode.hc[l]))
+    cj0 = cdiv(4.0 * constant.e0 * csqrt(2.0 * param.eta) * vc * csqrt(vc),
+                   9.0 * cathode.hc[l] * cathode.hc[l])
 
     cjc = cj0 if cj0 < cjm else cjm
     if cj0 < cjm:
@@ -3228,7 +3311,7 @@ def set_initial_conditions_for_trajectories(lti, kk):
                 rba0 = ra0 + factor * (rb0 - ra0)
                 dz = zb0 - za0
                 dr = rb0 - ra0
-                dl = math.sqrt(dz * dz + dr * dr)
+                dl = csqrt(dz * dz + dr * dr)
                 if kk:
                     ray.zct[l] = zba0
                     ray.rct[l] = rba0
@@ -3240,12 +3323,12 @@ def set_initial_conditions_for_trajectories(lti, kk):
                 rm = 0.5 * (ra0 + rb0)
                 dz = zb0 - zm
                 dr = rb0 - rm
-                dl = math.sqrt(dz * dz + dr * dr)
+                dl = csqrt(dz * dz + dr * dr)
                 d0 = rc0 * rc0 - dl * dl
                 if d0 < 0.0:
                     error_message("Cathode radius of curvature too small")
                 else:
-                    d0 = math.sqrt(d0)
+                    d0 = csqrt(d0)
                 signrc = -1.0 if rc0 < 0.0 else 1.0
                 z0 = zm - signrc * d0 * dr / dl
                 r0 = rm + signrc * d0 * dz / dl
@@ -3334,8 +3417,8 @@ def set_initial_velocity_of_trajectory(itraj):
     if ele.vi < 0.0:
         return
 
-    vdot = 0.0 if ele.vi < 0.0 else math.sqrt(2.0 * param.eta * ele.vi)
-    ray.zdotq = vdot * math.sqrt(1.0 - ray.sint[itraj] * ray.sint[itraj])
+    vdot = 0.0 if ele.vi < 0.0 else csqrt(2.0 * param.eta * ele.vi)
+    ray.zdotq = vdot * csqrt(1.0 - ray.sint[itraj] * ray.sint[itraj])
     ray.xdotq = vdot * ray.sint[itraj]
     ray.ydotq = 0.0
 
@@ -3376,19 +3459,19 @@ def compute_next_step_of_trajectory_by_ps_method():
     t = ray.t0
 
     if ele.iele == 1:
-        aeq = math.sqrt(ele.ez * ele.ez + ele.er * ele.er)
+        aeq = csqrt(ele.ez * ele.ez + ele.er * ele.er)
         ds = ele.sl * param.dt
         if aeq * ds > 1.0e-5 * veq2:
-            t = (-math.sqrt(veq2) + math.sqrt(veq2 + 2.0 * aeq * ds)) / aeq
+            t = (-csqrt(veq2) + csqrt(veq2 + 2.0 * aeq * ds)) / aeq
         elif veq2 > 0.0:
-            t = ds / math.sqrt(veq2)
+            t = ds / csqrt(veq2)
         ray.t0 = t
 
     if mag.imag == 1:
         ds = mag.sl * param.dt
         tm = t
         if veq2 > 0.0:
-            tm = ds / math.sqrt(veq2)
+            tm = ds / csqrt(veq2)
         if ele.iele != 1 or (ele.iele and tm < t):
             t = tm
 
@@ -3398,7 +3481,7 @@ def compute_next_step_of_trajectory_by_ps_method():
     ray.yq += (ray.ydotq + (0.5 * ray.y2 + ray.y3 * t / 6.0) * t) * t
     ray.zq += (ray.zdotq + (0.5 * ray.z2 + ray.z3 * t / 6.0) * t) * t
 
-    ray.rq = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+    ray.rq = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
     ray.thq = arctan2(ray.yq, ray.xq)
 
     ray.xdotq += (ray.x2 + 0.5 * ray.x3 * t) * t
@@ -3585,7 +3668,7 @@ def compute_electrostatic_field_components(veli):
                 veng2 = (ray.zdotq * ray.zdotq + ray.xdotq * ray.xdotq
                          + ray.ydotq * ray.ydotq)
                 if veng2 > 0.0:
-                    f = math.sqrt(veng1 / veng2)
+                    f = csqrt(veng1 / veng2)
                     ray.zdotq *= f
                     ray.xdotq *= f
                     ray.ydotq *= f
@@ -3704,8 +3787,8 @@ def compute_field_components(v, duv, amap, bmap, iflag, fflag, iq, jq, il, coef)
     set_mapping_coefficients_for_one_element(amap, bmap, iq, jq, il)
 
     # set sl = minimum mesh length
-    dl1 = 2.0 * math.sqrt(map_.a1 * map_.a1 + map_.b1 * map_.b1)
-    dl2 = 2.0 * math.sqrt(map_.a2 * map_.a2 + map_.b2 * map_.b2)
+    dl1 = 2.0 * csqrt(map_.a1 * map_.a1 + map_.b1 * map_.b1)
+    dl2 = 2.0 * csqrt(map_.a2 * map_.a2 + map_.b2 * map_.b2)
     sl = dl1 if dl1 < dl2 else dl2
 
     # transfer coordinates (z, r) in physical space to (u, v) on mapping plane
@@ -4810,19 +4893,19 @@ def compute_one_trajectory_by_rk_method():
         t = ray.t0
 
         if ele.iele == 1:
-            aeq = math.sqrt(ele.ez * ele.ez + ele.er * ele.er)
+            aeq = csqrt(ele.ez * ele.ez + ele.er * ele.er)
             ds = ele.sl * param.dt
             if aeq * ds > 1.0e-5 * veq2:
-                t = (-math.sqrt(veq2) + math.sqrt(veq2 + 2.0 * aeq * ds)) / aeq
+                t = (-csqrt(veq2) + csqrt(veq2 + 2.0 * aeq * ds)) / aeq
             elif veq2 > 0.0:
-                t = ds / math.sqrt(veq2)
+                t = ds / csqrt(veq2)
             ray.t0 = t
 
         if mag.imag == 1:
             ds = mag.sl * param.dt
             tm = t
             if veq2 > 0.0:
-                tm = ds / math.sqrt(veq2)
+                tm = ds / csqrt(veq2)
             if ele.iele != 1 or (ele.iele and tm < t):
                 t = tm
 
@@ -4860,7 +4943,7 @@ def compute_one_trajectory_by_rk_method():
             ray.zq = zp1
             ray.xq = xp + 0.5 * cx1
             ray.yq = yp + 0.5 * cy1
-            ray.rq = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+            ray.rq = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
             ray.zdotq = zdotp + 0.5 * cdz1
             ray.xdotq = xdotp + 0.5 * cdx1
             ray.ydotq = ydotp + 0.5 * cdy1
@@ -4887,7 +4970,7 @@ def compute_one_trajectory_by_rk_method():
             ray.zq = zp1
             ray.xq = xp + 0.5 * cx2
             ray.yq = yp + 0.5 * cy2
-            ray.rq = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+            ray.rq = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
             ray.zdotq = zdotp + 0.5 * cdz2
             ray.xdotq = xdotp + 0.5 * cdx2
             ray.ydotq = ydotp + 0.5 * cdy2
@@ -4914,7 +4997,7 @@ def compute_one_trajectory_by_rk_method():
             ray.zq = zp1
             ray.xq = xp + cx3
             ray.yq = yp + cy3
-            ray.rq = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+            ray.rq = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
             ray.zdotq = zdotp + cdz3
             ray.xdotq = xdotp + cdx3
             ray.ydotq = ydotp + cdy3
@@ -4947,7 +5030,7 @@ def compute_one_trajectory_by_rk_method():
             ray.xdotq = xdotp + tf * (cdx1 + cdx2 + cdx2 + cdx3 + cdx3 + cdx4) / 6.0
             ray.ydotq = ydotp + tf * (cdy1 + cdy2 + cdy2 + cdy3 + cdy3 + cdy4) / 6.0
 
-            ray.rq = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+            ray.rq = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
             ray.thq = arctan2(ray.yq, ray.xq)
             break
         # ---- end of label start loop -------------------------------------
@@ -5006,7 +5089,7 @@ def record_trajectory_conditions_at_exit_plane(itraj):
     if ray.ihit == 0 and (ele.iele == 1 or mag.imag == 1):
         if param.m == 1:
             ray.rexit[itraj] = ray.rq
-            rdotq = math.sqrt(ray.xdotq * ray.xdotq + ray.ydotq * ray.ydotq)
+            rdotq = csqrt(ray.xdotq * ray.xdotq + ray.ydotq * ray.ydotq)
             if ray.rq >= ray.rp:
                 ray.sexit[itraj] = rdotq / ray.zdotq
             else:
@@ -5150,7 +5233,7 @@ def compute_paraxial_rays():
 
     alpha = 0.0 if rc0 == 0.0 else math.asin(min(1.0, max(-1.0, rq0 / rc0)))
 
-    vc0 = math.sqrt(2.0 * param.eta * param.dv)
+    vc0 = csqrt(2.0 * param.eta * param.dv)
     if param.m != 1:
         parax.zend = parax.zele[ele.jp]
     else:
@@ -5233,7 +5316,7 @@ def compute_paraxial_rays():
 
     # five paraxial rays with different initial energies
     for l in range(1, 6):
-        dvv = float(l) * math.sqrt(2.0 * param.eta * dv0)
+        dvv = float(l) * csqrt(2.0 * param.eta * dv0)
 
         if rc0 >= 0.0:
             ray.zq = parax.zele[1]
@@ -5246,7 +5329,7 @@ def compute_paraxial_rays():
         ray.ydotq = 0.0
         rc_, zc, sc, rcdot = compute_one_paraxial_ray()
         parax.zchx[l] = zc
-        parax.sdvv[l] = float(l) * math.sqrt(dvv0)
+        parax.sdvv[l] = float(l) * csqrt(dvv0)
 
 
 def set_axial_derivatives_of_potentials(z, v, v1, s, t, u, n):
@@ -5318,8 +5401,8 @@ def compute_one_paraxial_ray():
                        + 0.5 * bz0 * ray.xq * ray.z2 + b0 * ray.x2)
 
     signdot = solve_paraxial_motion_equation()
-    rp = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
-    rpdot = signdot * math.sqrt(ray.xdotq * ray.xdotq + ray.ydotq * ray.ydotq)
+    rp = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+    rpdot = signdot * csqrt(ray.xdotq * ray.xdotq + ray.ydotq * ray.ydotq)
     sp = rpdot / ray.zdotq
     zp = parax.zend - rp / sp if sp != 0.0 else parax.zend
 
@@ -5369,7 +5452,7 @@ def compute_next_step_of_paraxial_ray(h):
     if ray.z2 == 0.0:
         t = parax.t0 * h / ray.zdotq
     else:
-        t = parax.t0 * (math.sqrt(ray.zdotq * ray.zdotq + 2.0 * ray.z2 * h)
+        t = parax.t0 * (csqrt(ray.zdotq * ray.zdotq + 2.0 * ray.z2 * h)
                         - ray.zdotq) / ray.z2
     if t <= 0.0:
         t = parax.t0 * h / ray.zdotq
@@ -5394,8 +5477,8 @@ def compute_next_step_of_paraxial_ray(h):
     ray.zdotq += (ray.z2 + 0.5 * ray.z3 * t) * t
     ray.xdotq += (ray.x2 + 0.5 * ray.x3 * t) * t
     ray.ydotq += (ray.y2 + 0.5 * ray.y3 * t) * t
-    rp = math.sqrt(xp * xp + yp * yp)
-    rq = math.sqrt(ray.xq * ray.xq + ray.yq * ray.yq)
+    rp = csqrt(xp * xp + yp * yp)
+    rq = csqrt(ray.xq * ray.xq + ray.yq * ray.yq)
     signs = -1.0 if rp < rq else 1.0
     ray.xq = xp
     ray.yq = yp
@@ -5504,13 +5587,13 @@ def least_fit_polynomial(z, s, a, l, n):
     for i in range(1, n + 1):
         ysum = 0.0
         for j in range(1, l + 1):
-            ysum += z[j] * (s[j] ** float(i - 1))
+            ysum += z[j] * cpow(s[j], float(i - 1))
         yn[i] = ysum
         for m in range(1, n + 1):
             k += 1
             xsum = 0.0
             for j in range(1, l + 1):
-                xsum += s[j] ** float(i + m - 2)
+                xsum += cpow(s[j], float(i + m - 2))
             xn[k] = xsum
 
     solve_full_matrix_equation(xn, yn, n)
