@@ -14,17 +14,13 @@ results are identical to those of the original Optics.exe.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import traceback
 
-import matplotlib
-matplotlib.use("QtAgg")
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
-
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QFont
+from PyQt6.QtCore import QPointF, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,6 +34,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -105,25 +102,203 @@ class TraceWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-# plotting helper
+# plotting helper - pure Qt painting, no matplotlib / numpy required
 # ---------------------------------------------------------------------------
-class Plot(FigureCanvasQTAgg):
-    def __init__(self):
-        self.fig = Figure(figsize=(5, 3), tight_layout=True)
-        super().__init__(self.fig)
-        self.ax = self.fig.add_subplot(111)
+STYLE_COLORS = {
+    "b": QColor(96, 165, 250),
+    "r": QColor(248, 113, 113),
+    "g": QColor(52, 211, 153),
+    "k": QColor(226, 232, 240),
+    "m": QColor(192, 132, 252),
+    "c": QColor(34, 211, 238),
+    "y": QColor(251, 191, 36),
+}
 
+
+def _nice(v):
+    """Compact axis tick label."""
+    if v == 0:
+        return "0"
+    a = abs(v)
+    if a >= 1.0e5 or a < 1.0e-3:
+        return "%.2e" % v
+    if a >= 100:
+        return "%.0f" % v
+    if a >= 1:
+        return "%.2f" % v
+    return "%.4f" % v
+
+
+class Plot(QWidget):
+    """A tiny line-chart widget drawn with QPainter.
+
+    Keeps the same small API the rest of the window uses::
+
+        p.clear(title, xlabel, ylabel)
+        p.plot(xs, ys, "b-", label="Ra")
+        p.legend()
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(240)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Expanding)
+        self.setAutoFillBackground(True)
+        self._series = []
+        self._title = ""
+        self._xlabel = ""
+        self._ylabel = ""
+        self._legend = False
+        self._marks = []
+
+    # -- API ---------------------------------------------------------------
     def clear(self, title="", xlabel="", ylabel=""):
-        self.ax.clear()
-        self.ax.set_title(title)
-        self.ax.set_xlabel(xlabel)
-        self.ax.set_ylabel(ylabel)
-        self.ax.grid(True, alpha=0.3)
-        self.draw()
+        self._series = []
+        self._marks = []
+        self._title = title
+        self._xlabel = xlabel
+        self._ylabel = ylabel
+        self.update()
 
-    def plot(self, *args, **kw):
-        self.ax.plot(*args, **kw)
-        self.draw()
+    def plot(self, xs, ys, style="b-", label=None, **kw):
+        colour = STYLE_COLORS.get((style or "b")[0], STYLE_COLORS["b"])
+        pts = [(x, y) for x, y in zip(xs, ys)
+               if isinstance(x, (int, float)) and isinstance(y, (int, float))
+               and math.isfinite(x) and math.isfinite(y)]
+        self._series.append((label or kw.get("label") or "", colour, pts))
+        self.update()
+
+    def legend(self, *a, **kw):
+        self._legend = True
+        self.update()
+
+    def set_marks(self, marks):
+        """Vertical dashed markers: [(x, text), ...]."""
+        self._marks = list(marks or [])
+        self.update()
+
+    # -- painting ----------------------------------------------------------
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor(17, 24, 39))
+
+        L, R, T, B = 74, self.width() - 18, 34, self.height() - 46
+        if R - L < 60 or B - T < 40:
+            return
+
+        xs_all = [x for _, _, pp in self._series for x, _ in pp]
+        ys_all = [y for _, _, pp in self._series for _, y in pp]
+        if not xs_all:
+            p.setPen(QColor(120, 132, 155))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                       self._title or "no data")
+            return
+
+        xmin, xmax = min(xs_all), max(xs_all)
+        ymin, ymax = min(ys_all), max(ys_all)
+        if xmax == xmin:
+            xmax = xmin + 1.0
+        if ymax == ymin:
+            ymax, ymin = ymin + 1.0, ymin - 1.0
+        pad = (ymax - ymin) * 0.08
+        ymin -= pad
+        ymax += pad
+
+        def px(x):
+            return L + (x - xmin) / (xmax - xmin) * (R - L)
+
+        def py(y):
+            return B - (y - ymin) / (ymax - ymin) * (B - T)
+
+        # grid + ticks
+        grid = QPen(QColor(36, 48, 73))
+        grid.setWidth(1)
+        tick_font = QFont(self.font())
+        tick_font.setPointSizeF(max(7.0, self.font().pointSizeF() - 1.5))
+
+        for k in range(6):
+            yv = ymin + (ymax - ymin) * k / 5.0
+            yy = py(yv)
+            p.setPen(grid)
+            p.drawLine(QPointF(L, yy), QPointF(R, yy))
+            p.setPen(QColor(124, 138, 165))
+            p.setFont(tick_font)
+            p.drawText(QPointF(6, yy + 4), _nice(yv))
+
+        for k in range(6):
+            xv = xmin + (xmax - xmin) * k / 5.0
+            xx = px(xv)
+            p.setPen(grid)
+            p.drawLine(QPointF(xx, T), QPointF(xx, B))
+            p.setPen(QColor(124, 138, 165))
+            p.setFont(tick_font)
+            txt = _nice(xv)
+            w = p.fontMetrics().horizontalAdvance(txt)
+            p.drawText(QPointF(xx - w / 2.0, B + 16), txt)
+
+        # zero line
+        if ymin < 0 < ymax:
+            p.setPen(QPen(QColor(63, 77, 107), 1.2))
+            p.drawLine(QPointF(L, py(0)), QPointF(R, py(0)))
+
+        # vertical markers
+        for xv, lab in self._marks:
+            if xmin <= xv <= xmax:
+                xx = px(xv)
+                pen = QPen(QColor(245, 158, 11), 1)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.drawLine(QPointF(xx, T), QPointF(xx, B))
+                if lab:
+                    p.setFont(tick_font)
+                    p.drawText(QPointF(xx + 3, T + 12), lab)
+
+        # series
+        for label, colour, pts in self._series:
+            if len(pts) < 2:
+                continue
+            pen = QPen(colour)
+            pen.setWidthF(1.5)
+            p.setPen(pen)
+            poly = QPolygonF([QPointF(px(x), py(y)) for x, y in pts])
+            p.drawPolyline(poly)
+
+        # frame
+        p.setPen(QPen(QColor(55, 65, 81)))
+        p.drawRect(L, T, R - L, B - T)
+
+        # title / axis labels
+        p.setPen(QColor(203, 213, 225))
+        p.setFont(self.font())
+        p.drawText(QPointF(L, 20), self._title)
+        if self._xlabel:
+            p.setPen(QColor(124, 138, 165))
+            p.setFont(tick_font)
+            p.drawText(QPointF(R, self.height() - 8), self._xlabel)
+        if self._ylabel:
+            p.save()
+            p.setPen(QColor(124, 138, 165))
+            p.setFont(tick_font)
+            p.translate(14, T + 60)
+            p.rotate(-90)
+            p.drawText(QPointF(0, 0), self._ylabel)
+            p.restore()
+
+        # legend
+        if self._legend:
+            lx = L + 10
+            p.setFont(tick_font)
+            for label, colour, _pts in self._series:
+                if not label:
+                    continue
+                p.setPen(QPen(colour, 2.5))
+                p.drawLine(QPointF(lx, T + 12), QPointF(lx + 18, T + 12))
+                p.setPen(QColor(203, 213, 225))
+                p.drawText(QPointF(lx + 23, T + 16), label)
+                lx += 30 + p.fontMetrics().horizontalAdvance(label)
+        p.end()
 
 
 # ---------------------------------------------------------------------------
@@ -440,7 +615,7 @@ class MainWindow(QMainWindow):
                       "b-", label="Ra")
         self.p_r.plot(z, [r.rb[j] * 1e3 for j in range(1, nj + 1)],
                       "r-", label="Rb")
-        self.p_r.ax.legend(loc="best")
+        self.p_r.legend()
 
         lf = tr.lfield
         self.p_b.clear("Axial field Bz(z)", "z (mm)", "B (T)")
@@ -451,13 +626,12 @@ class MainWindow(QMainWindow):
     def plot_wrays(self, tr):
         r = tr.rays
         nj = tr.col.nj
-        wx = [r.wa[j].real for j in range(1, nj + 1)]
-        wy = [r.wa[j].imag for j in range(1, nj + 1)]
-        self.p_w.clear("Complex ray Wa", "Re(Wa) (mm)", "Im(Wa) (mm)")
-        self.p_w.plot(wx, wy, "b-")
-        wx = [r.wb[j].real for j in range(1, nj + 1)]
-        wy = [r.wb[j].imag for j in range(1, nj + 1)]
-        self.p_w.plot(wx, wy, "r-")
+        self.p_w.clear("Complex rays Wa / Wb", "Re (mm)", "Im (mm)")
+        self.p_w.plot([r.wa[j].real for j in range(1, nj + 1)],
+                      [r.wa[j].imag for j in range(1, nj + 1)], "b-", label="Wa")
+        self.p_w.plot([r.wb[j].real for j in range(1, nj + 1)],
+                      [r.wb[j].imag for j in range(1, nj + 1)], "r-", label="Wb")
+        self.p_w.legend()
 
     def show_aber(self):
         QMessageBox.information(
@@ -469,21 +643,64 @@ class MainWindow(QMainWindow):
             "the tracer object.")
 
 
+def _log_crash(text):
+    """Append a traceback next to this script and echo it to stderr."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "optics_gui_error.log")
+        with open(path, "a", encoding="utf-8") as fp:
+            fp.write(text + "\n" + ("-" * 70) + "\n")
+    except Exception:
+        pass
+    try:
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    """Never let an unexpected error tear the window down silently."""
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    _log_crash(text)
+    try:
+        QMessageBox.critical(
+            None, "OPTICS - unexpected error",
+            "An unexpected error occurred.\n\n%s\n\n"
+            "Details were written to optics_gui_error.log" % exc_value)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
+    sys.excepthook = _excepthook
+
     app = QApplication(argv)
-    win = MainWindow()
+
+    try:
+        win = MainWindow()
+    except Exception:
+        _log_crash(traceback.format_exc())
+        QMessageBox.critical(None, "OPTICS - startup failed",
+                             "The window could not be created.\n\n"
+                             + traceback.format_exc(limit=3)
+                             + "\nSee optics_gui_error.log")
+        return 1
 
     # convenience: pre-load a file if one is given on the command line
     if len(argv) > 1 and os.path.isfile(argv[-1]):
         p = argv[-1]
-        if p.lower().endswith(".dat"):
-            head = open(p, "r", errors="replace").read(4096).upper()
-            if "MESH" in head or "NODE" in head:
-                win.mesh_row.set_path(p)
-            else:
-                win.col_row.set_path(p)
-                win.run_column()
+        try:
+            if p.lower().endswith(".dat"):
+                head = open(p, "r", errors="replace").read(4096).upper()
+                if "MESH" in head or "NODE" in head:
+                    win.mesh_row.set_path(p)
+                else:
+                    win.col_row.set_path(p)
+                    win.run_column()
+        except Exception:
+            _log_crash(traceback.format_exc())
 
     win.show()
     return app.exec()
