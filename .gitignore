@@ -24,3 +24,6 @@ __pycache__/
 
 # OPTICS 웹 GUI 업로드 작업 폴더 (사용자 업로드 임시)
 OPTICS/python/_runs/
+
+# OPTICS 단일 파일 앱이 만드는 작업 폴더
+OPTICS/python/_work/

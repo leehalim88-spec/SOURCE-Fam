@@ -33,7 +33,27 @@ import math
 import os
 import sys
 
-import numpy as np
+# numpy is only needed by the FEM field solver (stage 1).  The column stage
+# (optics_com / optics_trace) uses nothing but the standard library, so the
+# import is deferred: a machine without numpy can still run column focusing.
+try:  # pragma: no cover
+    import numpy as np
+except Exception:  # pragma: no cover - hand-off to _ensure_numpy()
+    np = None
+
+
+def _ensure_numpy():
+    """Import numpy on demand, with a clear message if it is missing."""
+    global np
+    if np is None:
+        try:
+            import numpy as _np
+        except Exception as exc:  # pragma: no cover
+            raise OpticsError(
+                ": Field calculation needs numpy (pip install numpy). "
+                "Column calculation works without it.") from exc
+        np = _np
+    return np
 
 try:  # optional: compile the O(n) loops; the pure-python fallback is identical
     from numba import njit

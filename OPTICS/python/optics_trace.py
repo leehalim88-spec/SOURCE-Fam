@@ -2180,6 +2180,97 @@ class Tracer:
         return self.f.mcr
 
 
+# ======================================================================
+# AberIO.cpp : Write_Out_1st_Order_Properties  -- the .res report
+# ======================================================================
+def format_res(tr: "Tracer") -> str:
+    """Render the first-order properties report exactly like Optics.exe."""
+    ai = tr.ai
+    f, col, pp = tr.f, tr.col, tr.parpro
+    region, aux = tr.region, ai.aux
+    out = []
+    W = out.append
+    EQ = "=" * 78
+    PID = math.atan(1.0) / 45.0          # pi / 180, as in the original
+
+    W("\n\n")
+    W(EQ + "\n\n\n")
+    W("%70s\n\n\n\n" %
+      "FIELD AND DRIFT REGIONS AND NUMBER OF INTERVALS FOR COMPUTATION")
+    W(" TOTAL NUMBER OF INTERVALS FOR COMPUTATION             = %11d\n\n"
+      % (col.nj - 1))
+
+    W("  FIELD REGIONS:\n")
+    for n in range(1, region.num + 1):
+        W("   %1d: (%10.4f mm ~ %10.4f mm) NO. OF INTERVALS = %11d\n"
+          % (n, region.za[n] * 1.0e3, region.zb[n] * 1.0e3,
+             region.interval[n]))
+
+    if region.num > 1:
+        W("\n  DRIFT REGIONS:\n")
+    for n in range(1, region.num):
+        t = aux.ap_test[n] + aux.zc_test[n]
+        if t == 0:
+            iv = 2
+        elif t == 1:
+            iv = 4
+        elif aux.ap_test[n] * aux.zc_test[n] == 1:
+            iv = 6
+        else:
+            continue
+        W("   %1d: (%10.4f mm ~ %10.4f mm) NO. OF INTERVALS = %11d\n"
+          % (n, region.zb[n] * 1.0e3, region.za[n + 1] * 1.0e3, iv))
+
+    W("\n\n\n")
+    W(EQ)
+    W("\n\n\n%47s\n\n\n%21s\n\n"
+      % ("FIRST-ORDER PROPERTIES", "FOCUSING PROPERTIES:"))
+
+    if col.nleb > 0:
+        for i in range(1, col.nleb + 1):
+            ml = ai.mlens[i]
+            W("%23s%2d%33s%12.4f\n"
+              % ("MAGNETIC LENS No.", i, "EXCITATION  (Ampturns)   =",
+                 ml.amlb * ml.ex))
+        W("\n\n\n")
+
+    if col.nlev > 0:
+        for i in range(1, col.nlev + 1):
+            el = ai.elens[i]
+            W("%28s%2d%28s%12.4f\n"
+              % ("ELECTROSTATIC LENS No.", i,
+                 "ELECTRODE-1    (Volts)   =", el.vele[1]))
+            if el.nelec > 1:
+                for n in range(2, el.nelec + 1):
+                    W("%42s%1d%15s%12.4f\n"
+                      % ("ELECTRODE-", n, "(Volts)   =", el.vele[n]))
+        W("\n\n\n")
+
+    ang_mag = cdiv(math.sqrt(cdiv(aux.v_object, aux.v_image)), pp.mag)
+    W("%58s%12.4f\n"
+      % ("ANGULAR MAGNIFICATION ..........................   =", ang_mag))
+
+    if f.mcr > 1:
+        for i in range(1, f.mcr + 1):
+            W("      SECTION %2d MAGNIFICATION .......................   =%12.4f\n"
+              % (i, pp.mag_section[i]))
+
+    W("%58s%12.4f\n%58s%12.4f\n"
+      % ("MAGNIFICATION ..................................   =", pp.mag,
+         "ROTATION ANGLE ....................    (degrees)   =",
+         pp.thi / PID))
+    W("\n\n\n")
+    return "".join(s.replace("\r\n", "\n") for s in out).replace("\n", "\r\n")
+
+
+def write_res(tr: "Tracer", path: str) -> str:
+    """Write the .res report (CRLF, like the Windows original)."""
+    text = format_res(tr)
+    with open(path, "w", encoding="latin-1", newline="") as fp:
+        fp.write(text)
+    return path
+
+
 def trace(path: str, progress=None) -> Tracer:
     ai = read_aber_input_data(path)
     tr = Tracer(ai)
