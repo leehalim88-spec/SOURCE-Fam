@@ -67,15 +67,52 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def engine_script(filename):
-    # Full path of one of the Python SOURCE programs (beside this GUI file).
-    return os.path.join(APP_DIR, filename)
+# ---------------------------------------------------------------------------
+# Numbered names of the engine programs, in the order they are used.
+# These are the names shown in the tabs, buttons and messages.
+# ---------------------------------------------------------------------------
+PROGRAM_ORDER = [
+    ('M', '1. SOURCEM.py'),
+    ('V', '2. SOURCEV.py'),
+    ('T', '3. SOURCET.py'),
+    ('A', '4. SOURCEA.py'),
+    ('P', '5. SOURCEP.py'),
+    ('B', '6. SOURCEB.py'),
+]
+
+PROGRAM_NAMES = dict(PROGRAM_ORDER)
+
+# File names to look for, in order.  The numbered name comes first, so the
+# programs may be stored either as '2. SOURCEV.py' or as 'SOURCEV.py'.
+PROGRAM_FILES = {
+    key: [name, name.split('. ', 1)[1]] for key, name in PROGRAM_ORDER
+}
+
+
+def pname(key):
+    # Display name of a program: pname('V') -> '2. SOURCEV.py'
+    return PROGRAM_NAMES[key]
+
+
+def engine_script(key):
+    # Full path of one of the Python SOURCE programs, looked up by its short
+    # key ('M', 'V', 'T', 'A', 'P', 'B').  Both the numbered file name and
+    # the plain one are accepted, so the programs can be stored under either
+    # name without touching the GUI again.
+    candidates = PROGRAM_FILES.get(key)
+    if not candidates:
+        raise KeyError('unknown engine program: %r' % (key,))
+    for name in candidates:
+        path = os.path.join(APP_DIR, name)
+        if os.path.exists(path):
+            return path
+    return os.path.join(APP_DIR, candidates[-1])
 
 
 def run_python_engine(script_path, args, cwd):
     # Start a Python SOURCE program and wait for it.
     # Same subprocess architecture as before, but the program is Python:
-    #     python SOURCEV.py <root>
+    #     python "2. SOURCEV.py" <root>
     # Nothing is typed on stdin, so a program that asks for the root from
     # its command line never blocks waiting for a terminal.
     cmd = [sys.executable, script_path] + [str(a) for a in args]
@@ -132,7 +169,7 @@ class RunWorker(QThread):
     def run(self):
         try:
             if not os.path.exists(self.exe_path):
-                self.error_signal.emit("SOURCEV.py 를 찾을 수 없습니다 (데이터 폴더 확인):\n%s" % self.exe_path)
+                self.error_signal.emit(pname('V') + " 를 찾을 수 없습니다 (데이터 폴더 확인):\n%s" % self.exe_path)
                 return
 
             dat_file = os.path.join(self.base_dir, "%s.dat" % self.root_name)
@@ -158,7 +195,7 @@ class RunWorker(QThread):
             if final_results:
                 self.finished_signal.emit(final_results)
             else:
-                self.error_signal.emit("SOURCEV 실행은 되었으나 결과 파일이 없습니다.\n"
+                self.error_signal.emit(pname('V') + " 실행은 되었으나 결과 파일이 없습니다.\n"
                                        + engine_log(rc, out, err))
 
         except Exception as e:
@@ -179,7 +216,7 @@ class RunTrajectoryWorker(QThread):
     def run(self):
         try:
             if not os.path.exists(self.exe_path):
-                self.error_signal.emit("SOURCET.py 를 찾을 수 없습니다 (데이터 폴더 확인):\n%s" % self.exe_path)
+                self.error_signal.emit(pname('T') + " 를 찾을 수 없습니다 (데이터 폴더 확인):\n%s" % self.exe_path)
                 return
 
             rc, out, err = run_python_engine(self.exe_path, [self.root_name], self.base_dir)
@@ -190,7 +227,7 @@ class RunTrajectoryWorker(QThread):
                 traj_data = self.engine.parse_traj_results(res_path)
 
             if not traj_data:
-                self.error_signal.emit("SOURCET 실행 후 .res 결과를 읽지 못했습니다.\n"
+                self.error_signal.emit(pname('T') + " 실행 후 .res 결과를 읽지 못했습니다.\n"
                                        + engine_log(rc, out, err))
                 return
 
@@ -212,20 +249,20 @@ class RunSourceAWorker(QThread):
     def run(self):
         try:
             if not os.path.exists(self.exe_path):
-                self.error_signal.emit("SOURCEA.py 를 찾을 수 없습니다 (데이터 폴더 확인).\n경로: %s" % self.exe_path)
+                self.error_signal.emit(pname('A') + " 를 찾을 수 없습니다 (데이터 폴더 확인).\n경로: %s" % self.exe_path)
                 return
 
             rc, out, err = run_python_engine(self.exe_path, [self.root_name], self.base_dir)
 
             opt_path = os.path.join(self.base_dir, "%s.opt" % self.root_name)
             if not os.path.exists(opt_path):
-                self.error_signal.emit("SOURCEA 실행 후 .opt 결과가 없습니다.\n"
+                self.error_signal.emit(pname('A') + " 실행 후 .opt 결과가 없습니다.\n"
                                        + engine_log(rc, out, err))
                 return
 
-            self.finished_signal.emit("SOURCEA 실행이 완료되었습니다.", self.root_name)
+            self.finished_signal.emit(pname('A') + " 실행이 완료되었습니다.", self.root_name)
         except Exception as e:
-            self.error_signal.emit("SOURCEA 실행 중 오류: %s" % str(e))
+            self.error_signal.emit(pname('A') + " 실행 중 오류: %s" % str(e))
 
 
 class RunSourcePWorker(QThread):
@@ -241,7 +278,7 @@ class RunSourcePWorker(QThread):
     def run(self):
         try:
             if not os.path.exists(self.exe_path):
-                self.error_signal.emit("SOURCEP.py 를 찾을 수 없습니다 (데이터 폴더 확인).\n경로: %s" % self.exe_path)
+                self.error_signal.emit(pname('P') + " 를 찾을 수 없습니다 (데이터 폴더 확인).\n경로: %s" % self.exe_path)
                 return
 
             png_path = os.path.join(self.base_dir, "%s_plot.png" % self.root_name)
@@ -251,9 +288,9 @@ class RunSourcePWorker(QThread):
                 self.base_dir
             )
 
-            self.finished_signal.emit("SOURCEP 실행 완료 (PNG: %s)" % os.path.basename(png_path))
+            self.finished_signal.emit(pname('P') + " 실행 완료 (PNG: %s)" % os.path.basename(png_path))
         except Exception as e:
-            self.error_signal.emit("SOURCEP 실행 중 오류: %s" % str(e))
+            self.error_signal.emit(pname('P') + " 실행 중 오류: %s" % str(e))
 
 
 class RunSourceBWorker(QThread):
@@ -271,7 +308,7 @@ class RunSourceBWorker(QThread):
     def run(self):
         try:
             if not os.path.exists(self.exe_path):
-                self.error_signal.emit("SOURCEB.py 를 찾을 수 없습니다.\n경로: %s" % self.exe_path)
+                self.error_signal.emit(pname('B') + " 를 찾을 수 없습니다.\n경로: %s" % self.exe_path)
                 return
 
             # The old .exe was driven by typing nine answers on stdin.
@@ -291,11 +328,11 @@ class RunSourceBWorker(QThread):
             if os.path.exists(bri_path):
                 self.finished_signal.emit({'bri_path': bri_path, 'log': out})
             else:
-                self.error_signal.emit("SOURCEB 실행 완료되었으나 .bri 파일이 없습니다.\n"
+                self.error_signal.emit(pname('B') + " 실행 완료되었으나 .bri 파일이 없습니다.\n"
                                        + engine_log(rc, out, err))
 
         except Exception as e:
-            self.error_signal.emit("SOURCEB 실행 중 예외 발생: %s" % str(e))
+            self.error_signal.emit(pname('B') + " 실행 중 예외 발생: %s" % str(e))
 
 
 # =============================================================================
@@ -1140,7 +1177,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
                
         # --- TAB 1: Mesh 구성 ---
         self.tab_mesh_config = QWidget()
-        self.main_tabs.addTab(self.tab_mesh_config, "1. SOURCEM")
+        self.main_tabs.addTab(self.tab_mesh_config, pname('M'))
         mesh_layout = QHBoxLayout(self.tab_mesh_config)
         splitter_h = QSplitter(Qt.Orientation.Horizontal)
         mesh_layout.addWidget(splitter_h)
@@ -1161,7 +1198,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
         btn_layout = QHBoxLayout()
         btn_load = QPushButton("Load DAT"); btn_load.clicked.connect(self.load_file_dialog)
         btn_save = QPushButton("Save DAT"); btn_save.clicked.connect(self.save_file_dialog)
-        self.btn_run = QPushButton("Run SOURCEV"); self.btn_run.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; height: 35px;")
+        self.btn_run = QPushButton("Run " + pname('V')); self.btn_run.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; height: 35px;")
         self.btn_run.clicked.connect(self.run_simulation)
         self.btn_direct_run = QPushButton("Direct Run All"); self.btn_direct_run.setStyleSheet("background-color: #dc3545; color: white; font-weight: bold; height: 35px;")
         self.btn_direct_run.clicked.connect(self.start_direct_run)
@@ -1256,7 +1293,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
 
         # --- TAB 2: 분석 & Trajectory Setup ---
         self.tab_sourcev_ana = QWidget()
-        self.main_tabs.addTab(self.tab_sourcev_ana, "2. SOURCEV")
+        self.main_tabs.addTab(self.tab_sourcev_ana, pname('V'))
         ana_main_layout = QVBoxLayout(self.tab_sourcev_ana)
         self.ana_splitter = QSplitter(Qt.Orientation.Horizontal)
         ana_main_layout.addWidget(self.ana_splitter)
@@ -1264,10 +1301,10 @@ class SourceGUI_Final_v17_12(QMainWindow):
         self.summary_table = QTableWidget(0, 2); self.summary_table.setHorizontalHeaderLabels(["항목", "계산 결과"])
         self.summary_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.summary_table.setAlternatingRowColors(True)
-        left_res_vbox.addWidget(QLabel("<b>[SOURCEV] Summary</b>")); left_res_vbox.addWidget(self.summary_table)
+        left_res_vbox.addWidget(QLabel("<b>[" + pname('V') + "] Summary</b>")); left_res_vbox.addWidget(self.summary_table)
         self.traj_table = QTableWidget(0, 6); self.traj_table.setHorizontalHeaderLabels(["dE", "Exit Z", "Exit X", "Exit Y", "Slope X", "Slope Y"])
         self.traj_table.setAlternatingRowColors(True)
-        left_res_vbox.addWidget(QLabel("<b>[SOURCET] Trajectory Results (Text)</b>")); left_res_vbox.addWidget(self.traj_table)
+        left_res_vbox.addWidget(QLabel("<b>[" + pname('T') + "] Trajectory Results (Text)</b>")); left_res_vbox.addWidget(self.traj_table)
         self.ana_splitter.addWidget(left_res_widget)
         right_ana_widget = QWidget(); right_ana_vbox = QVBoxLayout(right_ana_widget)
         self.ana_plot_area = QWidget(); self.ana_plot_vbox = QVBoxLayout(self.ana_plot_area)
@@ -1298,33 +1335,33 @@ class SourceGUI_Final_v17_12(QMainWindow):
         right_ana_vbox.addWidget(self.traj_setup_frame); self.ana_splitter.addWidget(right_ana_widget); self.ana_splitter.setSizes([400, 1350])
 
         # --- TAB 3: SOURCET 궤적 시각화 ---
-        self.tab_traj_vis = QWidget(); self.main_tabs.addTab(self.tab_traj_vis, "3. SOURCET")
+        self.tab_traj_vis = QWidget(); self.main_tabs.addTab(self.tab_traj_vis, pname('T'))
         vis_layout = QHBoxLayout(self.tab_traj_vis); vis_splitter = QSplitter(Qt.Orientation.Horizontal); vis_layout.addWidget(vis_splitter)
         left_vis_widget = QWidget(); left_vis_vbox = QVBoxLayout(left_vis_widget)
         self.vis_traj_table = QTableWidget(0, 6); self.vis_traj_table.setHorizontalHeaderLabels(["dE (eV)", "Zexit (mm)", "Xexit (mm)", "Yexit (mm)", "XSlope", "YSlope"]); self.vis_traj_table.setAlternatingRowColors(True); self.vis_traj_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         left_vis_vbox.addWidget(QLabel("<b>Trajectory Data (Exit Plane)</b>")); left_vis_vbox.addWidget(self.vis_traj_table)
-        self.sourcea_group = QGroupBox("SOURCEA Setup & .CON File"); self.sourcea_group.setStyleSheet("font-weight: bold; margin-top: 10px;")
+        self.sourcea_group = QGroupBox(pname('A') + " Setup & .CON File"); self.sourcea_group.setStyleSheet("font-weight: bold; margin-top: 10px;")
         sa_layout = QGridLayout(); sa_layout.addWidget(QLabel("Rays:"), 0, 0); self.le_con_rays = QLineEdit("30"); self.le_con_rays.setStyleSheet("background-color: white; font-weight: normal;"); sa_layout.addWidget(self.le_con_rays, 0, 1)
         sa_layout.addWidget(QLabel("Time step factor:"), 1, 0); self.le_con_ts = QLineEdit("0.3"); self.le_con_ts.setStyleSheet("background-color: white; font-weight: normal;"); sa_layout.addWidget(self.le_con_ts, 1, 1)
-        self.btn_run_sourcea_tab3 = QPushButton("Create .CON & Run SOURCEA"); self.btn_run_sourcea_tab3.setStyleSheet("background-color: #cc4400; color: white; font-weight: bold; padding: 5px;"); self.btn_run_sourcea_tab3.clicked.connect(self.run_sourcea_tab3)
+        self.btn_run_sourcea_tab3 = QPushButton("Create .CON & Run " + pname('A')); self.btn_run_sourcea_tab3.setStyleSheet("background-color: #cc4400; color: white; font-weight: bold; padding: 5px;"); self.btn_run_sourcea_tab3.clicked.connect(self.run_sourcea_tab3)
         sa_layout.addWidget(self.btn_run_sourcea_tab3, 2, 0, 1, 2); self.sourcea_group.setLayout(sa_layout); left_vis_vbox.addWidget(self.sourcea_group); left_vis_vbox.addStretch(); vis_splitter.addWidget(left_vis_widget)
         right_vis_widget = QWidget(); right_vis_vbox = QVBoxLayout(right_vis_widget)
         self.traj_fig = Figure(facecolor='white'); self.traj_canvas = FigureCanvas(self.traj_fig); self.traj_ax = self.traj_fig.add_subplot(111); self.traj_toolbar = MyNavigationToolbar(self.traj_canvas, self.tab_traj_vis)
         right_vis_vbox.addWidget(self.traj_toolbar); right_vis_vbox.addWidget(self.traj_canvas); vis_splitter.addWidget(right_vis_widget); vis_splitter.setSizes([350, 1100])
 
         # --- TAB 4: SOURCEA 결과 분석 (.OPT) ---
-        self.tab_opt_vis = QWidget(); self.main_tabs.addTab(self.tab_opt_vis, "4. SOURCEA")
+        self.tab_opt_vis = QWidget(); self.main_tabs.addTab(self.tab_opt_vis, pname('A'))
         opt_layout = QHBoxLayout(self.tab_opt_vis); opt_splitter = QSplitter(Qt.Orientation.Horizontal); opt_layout.addWidget(opt_splitter)
         left_opt_widget = QWidget(); left_opt_vbox = QVBoxLayout(left_opt_widget)
         left_opt_vbox.addWidget(QLabel("<b>Optical Properties</b>")); self.opt_prop_table = QTableWidget(0, 2); self.opt_prop_table.setHorizontalHeaderLabels(["Property", "Value"]); self.opt_prop_table.setAlternatingRowColors(True); self.opt_prop_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.opt_prop_table.verticalHeader().setVisible(False); left_opt_vbox.addWidget(self.opt_prop_table)
         left_opt_vbox.addWidget(QLabel("<b>Cathode Current Densities</b>")); self.opt_table = QTableWidget(0, 6); self.opt_table.setHorizontalHeaderLabels(["Zc (mm)", "Rc (mm)", "Jc (A/cm²)", "Zcross (mm)", "Slope", "E-type"]); self.opt_table.setAlternatingRowColors(True); self.opt_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents); left_opt_vbox.addWidget(self.opt_table)
-        left_opt_vbox.addStretch(); self.sourcep_group = QGroupBox("SOURCEP Visualization"); sourcep_layout = QHBoxLayout(); self.btn_run_sourcep = QPushButton("Run SOURCEP (External Viewer)"); self.btn_run_sourcep.setStyleSheet("background-color: #6600cc; color: white; font-weight: bold; height: 40px;"); self.btn_run_sourcep.clicked.connect(self.run_sourcep); sourcep_layout.addWidget(self.btn_run_sourcep); self.sourcep_group.setLayout(sourcep_layout); left_opt_vbox.addWidget(self.sourcep_group); opt_splitter.addWidget(left_opt_widget)
+        left_opt_vbox.addStretch(); self.sourcep_group = QGroupBox(pname('P') + " Visualization"); sourcep_layout = QHBoxLayout(); self.btn_run_sourcep = QPushButton("Run " + pname('P') + " (External Viewer)"); self.btn_run_sourcep.setStyleSheet("background-color: #6600cc; color: white; font-weight: bold; height: 40px;"); self.btn_run_sourcep.clicked.connect(self.run_sourcep); sourcep_layout.addWidget(self.btn_run_sourcep); self.sourcep_group.setLayout(sourcep_layout); left_opt_vbox.addWidget(self.sourcep_group); opt_splitter.addWidget(left_opt_widget)
         right_opt_widget = QWidget(); right_opt_vbox = QVBoxLayout(right_opt_widget); btn_load_opt_layout = QHBoxLayout(); self.btn_load_opt = QPushButton("Load .OPT Manually"); self.btn_load_opt.clicked.connect(self.load_opt_data_dialog); btn_load_opt_layout.addStretch(); btn_load_opt_layout.addWidget(self.btn_load_opt); right_opt_vbox.addLayout(btn_load_opt_layout)
         self.opt_fig = Figure(facecolor='white'); self.opt_canvas = FigureCanvas(self.opt_fig); self.opt_toolbar = MyNavigationToolbar(self.opt_canvas, self.tab_opt_vis); right_opt_vbox.addWidget(self.opt_toolbar); right_opt_vbox.addWidget(self.opt_canvas); opt_splitter.addWidget(right_opt_widget); opt_splitter.setSizes([500, 1000])
 
         # --- TAB 5: SOURCEP (구조 및 궤적 분석) ---
         self.tab_ray_analysis = QWidget()
-        self.main_tabs.addTab(self.tab_ray_analysis, "5. SOURCEP")
+        self.main_tabs.addTab(self.tab_ray_analysis, pname('P'))
         ray_layout = QVBoxLayout(self.tab_ray_analysis)
         
         top_controls_layout = QHBoxLayout()
@@ -1421,7 +1458,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
         
 
         # [NEW] SOURCEB Button in Tab 5
-        self.btn_run_sourceb_tab5 = QPushButton("Run SOURCEB")
+        self.btn_run_sourceb_tab5 = QPushButton("Run " + pname('B'))
         self.btn_run_sourceb_tab5.setStyleSheet("background-color: #e67e22; color: white; font-weight: bold;")
         self.btn_run_sourceb_tab5.clicked.connect(self.run_sourceb_from_tab5)
         top_controls_layout.addWidget(self.btn_run_sourceb_tab5)
@@ -1439,7 +1476,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
 
         # --- [NEW] TAB 6: SOURCEB (Brightness Analysis) ---
         self.tab_brightness = QWidget()
-        self.main_tabs.addTab(self.tab_brightness, "6. SOURCEB")
+        self.main_tabs.addTab(self.tab_brightness, pname('B'))
         bri_layout = QHBoxLayout(self.tab_brightness)
         bri_splitter = QSplitter(Qt.Orientation.Horizontal)
         bri_layout.addWidget(bri_splitter)
@@ -1447,7 +1484,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
         left_bri_widget = QWidget()
         left_bri_vbox = QVBoxLayout(left_bri_widget)
 
-        bri_input_group = QGroupBox("SOURCEB Parameters")
+        bri_input_group = QGroupBox(pname('B') + " Parameters")
         bri_input_grid = QGridLayout()
         bri_input_grid.addWidget(QLabel("Max Alpha (mrad):"), 0, 0)
         self.le_bri_max_alpha = QLineEdit("20.0") 
@@ -1457,7 +1494,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
         self.le_bri_step_alpha = QLineEdit("0.2") 
         bri_input_grid.addWidget(self.le_bri_step_alpha, 1, 1)
 
-        self.btn_rerun_sourceb = QPushButton("Re-Run SOURCEB")
+        self.btn_rerun_sourceb = QPushButton("Re-Run " + pname('B'))
         self.btn_rerun_sourceb.setStyleSheet("background-color: #28a745; color: white;")
         self.btn_rerun_sourceb.clicked.connect(self.run_sourceb_logic)
         bri_input_grid.addWidget(self.btn_rerun_sourceb, 2, 0, 1, 2)
@@ -1697,22 +1734,22 @@ class SourceGUI_Final_v17_12(QMainWindow):
         if not self.current_filepath: return
         self.simulation_finished_flag = False
         
-        self.btn_run.setEnabled(False); self.status_label.setText("SOURCEV 실행 중..."); self.progress_bar.setVisible(True); self.progress_bar.setRange(0, 0); QApplication.processEvents() 
+        self.btn_run.setEnabled(False); self.status_label.setText(pname('V') + " 실행 중..."); self.progress_bar.setVisible(True); self.progress_bar.setRange(0, 0); QApplication.processEvents() 
         self._sync_ui_to_engine(); self.engine.save(self.current_filepath)
         
         bd = os.path.dirname(self.current_filepath)
         rn = os.path.splitext(os.path.basename(self.current_filepath))[0]
-        ep = engine_script("SOURCEV.py")
+        ep = engine_script("V")
         
         self.worker = RunWorker(ep, rn, bd, self.engine); self.worker.finished_signal.connect(self.on_simulation_finished); self.worker.error_signal.connect(self.on_simulation_error); self.worker.start()
     
     def on_simulation_finished(self, results):
         self.last_results = results; self.update_analysis_ui(results)
         if 'pot_matrix' in results: self.chk_show_pot.setChecked(True); self.plot_mesh(preserve_view=True) 
-        self.progress_bar.setVisible(False); self.btn_run.setEnabled(True); self.status_label.setText("SOURCEV 완료")
+        self.progress_bar.setVisible(False); self.btn_run.setEnabled(True); self.status_label.setText(pname('V') + " 완료")
         
         if not self.is_direct_running:
-            QMessageBox.information(self, "Success", "SOURCEV 완료!")
+            QMessageBox.information(self, "Success", pname('V') + " 완료!")
         
         self.simulation_finished_flag = True
 
@@ -1732,10 +1769,10 @@ class SourceGUI_Final_v17_12(QMainWindow):
         bd = os.path.dirname(self.current_filepath)
         rn = os.path.splitext(os.path.basename(self.current_filepath))[0]
         ics_path = os.path.join(bd, f"{rn}.ics")
-        ep = engine_script("SOURCET.py")
+        ep = engine_script("T")
         
         if not self.engine.save_ics(ics_path, traj_params): QMessageBox.critical(self, "Error", "ICS 생성 실패"); return
-        self.btn_run_traj.setEnabled(False); self.status_label.setText("SOURCET 실행 중..."); self.progress_bar.setVisible(True); self.progress_bar.setRange(0, 0)
+        self.btn_run_traj.setEnabled(False); self.status_label.setText(pname('T') + " 실행 중..."); self.progress_bar.setVisible(True); self.progress_bar.setRange(0, 0)
         
         self.traj_worker = RunTrajectoryWorker(ep, rn, bd, self.engine); self.traj_worker.finished_signal.connect(self.on_traj_finished); self.traj_worker.error_signal.connect(self.on_traj_error); self.traj_worker.start()
     
@@ -1752,7 +1789,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
         if os.path.exists(ray_path): 
             self.last_trajectories = self.engine.parse_ray_file(ray_path); self.plot_trajectories(); self.main_tabs.setCurrentIndex(2)
             if not self.is_direct_running:
-                QMessageBox.information(self, "Success", "SOURCET 완료!")
+                QMessageBox.information(self, "Success", pname('T') + " 완료!")
         else: 
             if not self.is_direct_running:
                 QMessageBox.warning(self, "Warning", ".ray 파일 없음.")
@@ -1773,15 +1810,15 @@ class SourceGUI_Final_v17_12(QMainWindow):
         bd = os.path.dirname(self.current_filepath)
         rn = os.path.splitext(os.path.basename(self.current_filepath))[0]
         con_path = os.path.join(bd, f"{rn}.con")
-        ep = engine_script("SOURCEA.py")
+        ep = engine_script("A")
         
         if not self.engine.save_con(con_path, rays_val, ts_val): QMessageBox.critical(self, "Error", ".CON 실패"); return
-        self.btn_run_sourcea_tab3.setEnabled(False); self.status_label.setText("SOURCEA 실행 중..."); 
+        self.btn_run_sourcea_tab3.setEnabled(False); self.status_label.setText(pname('A') + " 실행 중..."); 
         
         self.sourcea_worker = RunSourceAWorker(ep, rn, bd); self.sourcea_worker.finished_signal.connect(self.on_sourcea_finished); self.sourcea_worker.error_signal.connect(self.on_sourcea_error); self.sourcea_worker.start()
     
     def on_sourcea_finished(self, msg, root_name):
-        self.btn_run_sourcea_tab3.setEnabled(True); self.status_label.setText("SOURCEA 완료")
+        self.btn_run_sourcea_tab3.setEnabled(True); self.status_label.setText(pname('A') + " 완료")
         if not self.is_direct_running:
             QMessageBox.information(self, "Success", msg)
         
@@ -1795,7 +1832,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
             self.run_sourcep() 
     
     def on_sourcea_error(self, msg): 
-        self.btn_run_sourcea_tab3.setEnabled(True); self.status_label.setText("SOURCEA 오류"); 
+        self.btn_run_sourcea_tab3.setEnabled(True); self.status_label.setText(pname('A') + " 오류"); 
         self.is_direct_running = False
         QMessageBox.critical(self, "Error", msg)
     
@@ -1804,12 +1841,12 @@ class SourceGUI_Final_v17_12(QMainWindow):
         
         bd = os.path.dirname(self.current_filepath)
         rn = os.path.splitext(os.path.basename(self.current_filepath))[0]
-        ep = engine_script("SOURCEP.py")
+        ep = engine_script("P")
         
-        self.btn_run_sourcep.setEnabled(False); self.status_label.setText("SOURCEP 실행 중..."); self.sourcep_worker = RunSourcePWorker(ep, rn, bd); self.sourcep_worker.finished_signal.connect(self.on_sourcep_finished); self.sourcep_worker.error_signal.connect(self.on_sourcep_error); self.sourcep_worker.start()
+        self.btn_run_sourcep.setEnabled(False); self.status_label.setText(pname('P') + " 실행 중..."); self.sourcep_worker = RunSourcePWorker(ep, rn, bd); self.sourcep_worker.finished_signal.connect(self.on_sourcep_finished); self.sourcep_worker.error_signal.connect(self.on_sourcep_error); self.sourcep_worker.start()
     
     def on_sourcep_finished(self, msg): 
-        self.btn_run_sourcep.setEnabled(True); self.status_label.setText("SOURCEP 완료")
+        self.btn_run_sourcep.setEnabled(True); self.status_label.setText(pname('P') + " 완료")
         if not self.is_direct_running:
             QMessageBox.information(self, "Success", msg)
         
@@ -1822,7 +1859,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
             QMessageBox.information(self, "Finished", "All Direct Run Steps Completed!")
     
     def on_sourcep_error(self, msg): 
-        self.btn_run_sourcep.setEnabled(True); self.status_label.setText("SOURCEP 오류"); 
+        self.btn_run_sourcep.setEnabled(True); self.status_label.setText(pname('P') + " 오류"); 
         self.is_direct_running = False
         QMessageBox.critical(self, "Error", msg)
 
@@ -2965,7 +3002,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
         # 경로 설정
         bd = os.path.dirname(self.current_filepath)
         rn = os.path.splitext(os.path.basename(self.current_filepath))[0]
-        exe_path = engine_script("SOURCEB.py")
+        exe_path = engine_script("B")
         
         # 사용자 입력값 가져오기 (Tab 6의 입력 필드)
         try:
@@ -2977,7 +3014,7 @@ class SourceGUI_Final_v17_12(QMainWindow):
 
         # UI 상태 업데이트
         self.btn_rerun_sourceb.setEnabled(False)
-        self.status_label.setText("SOURCEB 실행 중...")
+        self.status_label.setText(pname('B') + " 실행 중...")
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)  # Indeterminate mode
 
@@ -2991,18 +3028,18 @@ class SourceGUI_Final_v17_12(QMainWindow):
         """SOURCEB 실행 완료 콜백"""
         self.btn_rerun_sourceb.setEnabled(True)
         self.progress_bar.setVisible(False)
-        self.status_label.setText("SOURCEB 완료")
+        self.status_label.setText(pname('B') + " 완료")
         
         bri_path = result['bri_path']
         # 결과 파일 파싱 및 시각화
         self.load_and_plot_bri_data(bri_path)
-        QMessageBox.information(self, "Success", "SOURCEB 계산이 완료되었습니다.")
+        QMessageBox.information(self, "Success", pname('B') + " 계산이 완료되었습니다.")
 
     def on_sourceb_error(self, msg):
         """SOURCEB 실행 에러 콜백"""
         self.btn_rerun_sourceb.setEnabled(True)
         self.progress_bar.setVisible(False)
-        self.status_label.setText("SOURCEB 오류")
+        self.status_label.setText(pname('B') + " 오류")
         QMessageBox.critical(self, "Error", msg)
              
     def load_and_plot_bri_data(self, filepath):
