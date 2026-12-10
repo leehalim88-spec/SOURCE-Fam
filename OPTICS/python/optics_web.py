@@ -346,6 +346,12 @@ def healthz():
     return "ok"
 
 
+@app.get("/favicon.ico")
+def favicon():
+    # 브라우저 콘솔 404 경고 제거용 빈 응답
+    return app.response_class(b"", status=204)
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="ko">
 <head>
