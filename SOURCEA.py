@@ -2619,6 +2619,12 @@ def set_source_and_ml_mapping_coefficients():
 
 
 def set_mapping_coefficients_array(z, r, amap, bmap, il, jl):
+    # The arrays are about to be rewritten, so any cached element mapping
+    # is stale; force the next set_mapping_coefficients_for_one_element()
+    # call to reload the coefficients.
+    global _map_key
+    _map_key = None
+
     il1 = il + 1
     ip = il + il + 1
     l = 0
@@ -2697,7 +2703,23 @@ def set_mapping_coefficients_array(z, r, amap, bmap, il, jl):
             l += NPTS
 
 
+_map_key = None            # (i, j, il, amap, bmap) of the cached mapping
+
+_mesh_boundary_cache = {}
+
+
 def set_mapping_coefficients_for_one_element(amap, bmap, i, j, il):
+    # The same element is looked up twice in a row very often (once by
+    # compute_field_components and again by compute_potential_and_field),
+    # so skip the work when nothing has changed.  The 18 map_ globals are
+    # a pure function of these five values.
+    global _map_key
+    if (_map_key is not None and _map_key[0] == i and _map_key[1] == j
+            and _map_key[2] == il and _map_key[3] is amap
+            and _map_key[4] is bmap):
+        return
+    _map_key = (i, j, il, amap, bmap)
+
     k = 9 * ((j - 1) * (il + 1) + i - 1) + 1
 
     map_.a0 = amap[k]
@@ -3737,49 +3759,68 @@ def compute_electrostatic_field_components(veli):
             error_message("The Source-element where the ray lies not found")
 
 
-def check_point_inside_mesh(z, r, ip, jp):
-    inl = 0
-    inr = 0
-    ino = 0
+def _mesh_boundaries(z, r, ip, jp):
+    """Pre-slice the three mesh boundary polygons for check_point_inside_mesh().
+
+    The boundaries depend only on the mesh, which does not move during a run,
+    so the per-element tuples are built once and reused.  Keeping the z/r lists
+    alive inside the entry also guarantees that their ids cannot be recycled.
+    """
+    key = (id(z), id(r), ip, jp)
+    ent = _mesh_boundary_cache.get(key)
+    if ent is not None:
+        return ent
 
     ipjp = ip * jp
     ijp1 = ipjp - ip + 1
 
+    left = list(zip(z[1:ip], r[1:ip], z[2:ip + 1], r[2:ip + 1]))
+    right = list(zip(z[ijp1:ipjp], r[ijp1:ipjp],
+                     z[ijp1 + 1:ipjp + 1], r[ijp1 + 1:ipjp + 1]))
+    outer = [(z[k], r[k], z[k + ip], r[k + ip])
+             for k in range(1, ijp1, ip)]
+
+    ent = (left, right, outer, ijp1, z, r)
+    _mesh_boundary_cache[key] = ent
+    return ent
+
+
+def check_point_inside_mesh(z, r, ip, jp):
+    # The boundary scans below are the hottest loop in SOURCEA, so the
+    # element tuples are pre-sliced once per mesh (see _mesh_boundaries).
+    # The arithmetic is unchanged, hence the result is bit-for-bit identical
+    # to the original indexed loops.
+    left, right, outer, ijp1, _z, _r = _mesh_boundaries(z, r, ip, jp)
+
+    rq = ray.rq
+    zq = ray.zq
+
     # check if point is inside the left-hand boundary
-    for i in range(1, ip):
-        z1 = z[i]
-        r1 = r[i]
-        z2 = z[i + 1]
-        r2 = r[i + 1]
-        if (r2 - ray.rq) * (z1 - ray.zq) - (r1 - ray.rq) * (z2 - ray.zq) >= 0.0:
+    inl = 0
+    for z1, r1, z2, r2 in left:
+        if (r2 - rq) * (z1 - zq) - (r1 - rq) * (z2 - zq) >= 0.0:
             inl = 1
             break
 
+    if not inl:
+        return 0
+
     # check if point is inside the right-hand boundary
-    if inl:
-        for i in range(ijp1, ipjp):
-            z1 = z[i]
-            r1 = r[i]
-            z2 = z[i + 1]
-            r2 = r[i + 1]
-            if (r2 - ray.rq) * (z1 - ray.zq) - (r1 - ray.rq) * (z2 - ray.zq) < 1.0e-8 * abs(r1 - r2):
-                inr = 1
-                break
+    inr = 0
+    for z1, r1, z2, r2 in right:
+        if (r2 - rq) * (z1 - zq) - (r1 - rq) * (z2 - zq) < 1.0e-8 * abs(r1 - r2):
+            inr = 1
+            break
+
+    if not inr:
+        return 0
 
     # check if point is inside the outer boundary
-    if inl and inr:
-        i = 1
-        while i < ijp1:
-            z1 = z[i]
-            r1 = r[i]
-            z2 = z[i + ip]
-            r2 = r[i + ip]
-            if (r2 - ray.rq) * (z1 - ray.zq) - (r1 - ray.rq) * (z2 - ray.zq) <= 0.0:
-                ino = 1
-                break
-            i += ip
+    for z1, r1, z2, r2 in outer:
+        if (r2 - rq) * (z1 - zq) - (r1 - rq) * (z2 - zq) <= 0.0:
+            return 1
 
-    return inl * inr * ino
+    return 0
 
 
 def compute_field_components(v, duv, amap, bmap, iflag, fflag, iq, jq, il, coef):
@@ -3911,33 +3952,40 @@ def compute_field_components(v, duv, amap, bmap, iflag, fflag, iq, jq, il, coef)
 
 
 def transfer_z_and_r_to_u_and_v():
-    za0 = ray.zq - map_.a0
-    rb0 = ray.rq - map_.b0
-    c0 = map_.a1 * map_.b2 - map_.a2 * map_.b1
-    u0 = (map_.b2 * za0 - map_.a2 * rb0) / c0
-    v0 = (map_.a1 * rb0 - map_.b1 * za0) / c0
+    # The Newton iteration below touches every mapping coefficient many
+    # times, so bind them to locals instead of going through the module
+    # global on each use.
+    a0 = map_.a0; a1 = map_.a1; a2 = map_.a2; a3 = map_.a3
+    a4 = map_.a4; a5 = map_.a5; a6 = map_.a6; a7 = map_.a7; a8 = map_.a8
+    b0 = map_.b0; b1 = map_.b1; b2 = map_.b2; b3 = map_.b3
+    b4 = map_.b4; b5 = map_.b5; b6 = map_.b6; b7 = map_.b7; b8 = map_.b8
+    za0 = ray.zq - a0
+    rb0 = ray.rq - b0
+    c0 = a1 * b2 - a2 * b1
+    u0 = (b2 * za0 - a2 * rb0) / c0
+    v0 = (a1 * rb0 - b1 * za0) / c0
 
     u = u0
     v = v0
     n = 0
 
     while True:
-        z = (map_.a0 + (map_.a1 + map_.a3 * v0 + (map_.a4 + map_.a6 * v0) * u0) * u0
-             + (map_.a2 + (map_.a5 + (map_.a7 + map_.a8 * u0) * u0) * v0) * v0)
-        r = (map_.b0 + (map_.b1 + map_.b3 * v0 + (map_.b4 + map_.b6 * v0) * u0) * u0
-             + (map_.b2 + (map_.b5 + (map_.b7 + map_.b8 * u0) * u0) * v0) * v0)
+        z = (a0 + (a1 + a3 * v0 + (a4 + a6 * v0) * u0) * u0
+             + (a2 + (a5 + (a7 + a8 * u0) * u0) * v0) * v0)
+        r = (b0 + (b1 + b3 * v0 + (b4 + b6 * v0) * u0) * u0
+             + (b2 + (b5 + (b7 + b8 * u0) * u0) * v0) * v0)
 
         dz = z - ray.zq
         dr = r - ray.rq
 
-        fz = (map_.b2 + (map_.b3 + map_.b6 * u0) * u0
-              + 2.0 * (map_.b5 + (map_.b7 + map_.b8 * u0) * u0) * v0)
-        fr = (map_.a2 + (map_.a3 + map_.a6 * u0) * u0
-              + 2.0 * (map_.a5 + (map_.a7 + map_.a8 * u0) * u0) * v0)
-        gz = (map_.b1 + (map_.b3 + map_.b7 * v0) * v0
-              + 2.0 * (map_.b4 + (map_.b6 + map_.b8 * v0) * v0) * u0)
-        gr = (map_.a1 + (map_.a3 + map_.a7 * v0) * v0
-              + 2.0 * (map_.a4 + (map_.a6 + map_.a8 * v0) * v0) * u0)
+        fz = (b2 + (b3 + b6 * u0) * u0
+              + 2.0 * (b5 + (b7 + b8 * u0) * u0) * v0)
+        fr = (a2 + (a3 + a6 * u0) * u0
+              + 2.0 * (a5 + (a7 + a8 * u0) * u0) * v0)
+        gz = (b1 + (b3 + b7 * v0) * v0
+              + 2.0 * (b4 + (b6 + b8 * v0) * v0) * u0)
+        gr = (a1 + (a3 + a7 * v0) * v0
+              + 2.0 * (a4 + (a6 + a8 * v0) * v0) * u0)
 
         cj = fz * gr - fr * gz
         if cj == 0.0:
@@ -4633,22 +4681,57 @@ def compute_potential_and_field(v, amap, bmap, duv, uq, vq, coef, iq, jq, il):
         vx[4] = 0.0
         vx[5] = 0.0
 
-    anu = [0.0] * 6
-    anu1 = [0.0] * 6
-    anu2 = [0.0] * 6
-    anv = [0.0] * 6
-    anv1 = [0.0] * 6
-    anv2 = [0.0] * 6
+    # Shape functions and their first/second derivatives, evaluated
+    # inline (the former set_shape_function_and_derivatives calls) so the
+    # hot path avoids two extra function calls per point.
+    x = uq
+    x2 = x * x
+    x3 = x2 * x
+    x4 = x2 * x2
+    anu = [0.0,
+        -0.75 * x + x2 + 0.25 * x3 - 0.5 * x4,
+        1.0 - 2.0 * x2 + x4,
+        0.75 * x + x2 - 0.25 * x3 - 0.5 * x4,
+        -0.25 * (x - x2 - x3 + x4),
+        -0.25 * (x + x2 - x3 - x4)]
+    anu1 = [0.0,
+        -0.75 + 2.0 * x + 0.75 * x2 - 2.0 * x3,
+        -4.0 * (x - x3),
+        0.75 + 2.0 * x - 0.75 * x2 - 2.0 * x3,
+        -0.25 * (1.0 - 2.0 * x - 3.0 * x2 + 4.0 * x3),
+        -0.25 * (1.0 + 2.0 * x - 3.0 * x2 - 4.0 * x3)]
+    anu2 = [0.0,
+        2.0 + 1.5 * x - 6.0 * x2,
+        -4.0 * (1.0 - 3.0 * x2),
+        2.0 - 1.5 * x - 6.0 * x2,
+        -0.5 * (-1.0 - 3.0 * x + 6.0 * x2),
+        -0.5 * (1.0 - 3.0 * x - 6.0 * x2)]
 
-    set_shape_function_and_derivatives(anu, anu1, anu2, uq)
-    set_shape_function_and_derivatives(anv, anv1, anv2, vq)
+    x = vq
+    x2 = x * x
+    x3 = x2 * x
+    x4 = x2 * x2
+    anv = [0.0,
+        -0.75 * x + x2 + 0.25 * x3 - 0.5 * x4,
+        1.0 - 2.0 * x2 + x4,
+        0.75 * x + x2 - 0.25 * x3 - 0.5 * x4,
+        -0.25 * (x - x2 - x3 + x4),
+        -0.25 * (x + x2 - x3 - x4)]
+    anv1 = [0.0,
+        -0.75 + 2.0 * x + 0.75 * x2 - 2.0 * x3,
+        -4.0 * (x - x3),
+        0.75 + 2.0 * x - 0.75 * x2 - 2.0 * x3,
+        -0.25 * (1.0 - 2.0 * x - 3.0 * x2 + 4.0 * x3),
+        -0.25 * (1.0 + 2.0 * x - 3.0 * x2 - 4.0 * x3)]
+    anv2 = [0.0,
+        2.0 + 1.5 * x - 6.0 * x2,
+        -4.0 * (1.0 - 3.0 * x2),
+        2.0 - 1.5 * x - 6.0 * x2,
+        -0.5 * (-1.0 - 3.0 * x + 6.0 * x2),
+        -0.5 * (1.0 - 3.0 * x - 6.0 * x2)]
 
-    vi = compute_potential_derivatives(anu, anv, vx)
-    vux = compute_potential_derivatives(anu1, anv, vx)
-    vvx = compute_potential_derivatives(anu, anv1, vx)
-    vuux = compute_potential_derivatives(anu2, anv, vx)
-    vvvx = compute_potential_derivatives(anu, anv2, vx)
-    vuvx = compute_potential_derivatives(anu1, anv1, vx)
+    vi, vux, vvx, vuux, vvvx, vuvx = compute_potential_derivatives_6(
+        vx, anu, anu1, anu2, anv, anv1, anv2)
 
     a = [0.0] * 26
     ai = [0.0] * 26
@@ -4690,13 +4773,239 @@ def set_shape_function_and_derivatives(an, an1, an2, x):
     an2[5] = -0.5 * (1.0 - 3.0 * x - 6.0 * x2)
 
 
+def compute_potential_derivatives_6(vx, anu, anu1, anu2, anv, anv1, anv2):
+    """All six tensor-product sums of compute_potential_and_field().
+
+    The six sums are accumulated in a single unrolled pass instead of six
+    separate calls.  Every accumulator still receives its terms in the
+    original order (i outer, j inner) with the operands grouped exactly as
+    before, so each value is bit-for-bit identical to the un-fused code.
+    """
+    u0 = anu[1]; u1 = anu[2]; u2 = anu[3]; u3 = anu[4]; u4 = anu[5]
+    p0 = anu1[1]; p1 = anu1[2]; p2 = anu1[3]; p3 = anu1[4]; p4 = anu1[5]
+    q0 = anu2[1]; q1 = anu2[2]; q2 = anu2[3]; q3 = anu2[4]; q4 = anu2[5]
+    v0_ = anv[1]; v1_ = anv[2]; v2_ = anv[3]; v3_ = anv[4]; v4_ = anv[5]
+    w0 = anv1[1]; w1 = anv1[2]; w2 = anv1[3]; w3 = anv1[4]; w4 = anv1[5]
+    y0 = anv2[1]; y1 = anv2[2]; y2 = anv2[3]; y3 = anv2[4]; y4 = anv2[5]
+    vi = 0.0; vux = 0.0; vvx = 0.0; vuux = 0.0; vvvx = 0.0; vuvx = 0.0
+    t = vx[1]
+    vi += u0 * v0_ * t
+    vux += p0 * v0_ * t
+    vvx += u0 * w0 * t
+    vuux += q0 * v0_ * t
+    vvvx += u0 * y0 * t
+    vuvx += p0 * w0 * t
+    t = vx[2]
+    vi += u0 * v1_ * t
+    vux += p0 * v1_ * t
+    vvx += u0 * w1 * t
+    vuux += q0 * v1_ * t
+    vvvx += u0 * y1 * t
+    vuvx += p0 * w1 * t
+    t = vx[3]
+    vi += u0 * v2_ * t
+    vux += p0 * v2_ * t
+    vvx += u0 * w2 * t
+    vuux += q0 * v2_ * t
+    vvvx += u0 * y2 * t
+    vuvx += p0 * w2 * t
+    t = vx[4]
+    vi += u0 * v3_ * t
+    vux += p0 * v3_ * t
+    vvx += u0 * w3 * t
+    vuux += q0 * v3_ * t
+    vvvx += u0 * y3 * t
+    vuvx += p0 * w3 * t
+    t = vx[5]
+    vi += u0 * v4_ * t
+    vux += p0 * v4_ * t
+    vvx += u0 * w4 * t
+    vuux += q0 * v4_ * t
+    vvvx += u0 * y4 * t
+    vuvx += p0 * w4 * t
+    t = vx[6]
+    vi += u1 * v0_ * t
+    vux += p1 * v0_ * t
+    vvx += u1 * w0 * t
+    vuux += q1 * v0_ * t
+    vvvx += u1 * y0 * t
+    vuvx += p1 * w0 * t
+    t = vx[7]
+    vi += u1 * v1_ * t
+    vux += p1 * v1_ * t
+    vvx += u1 * w1 * t
+    vuux += q1 * v1_ * t
+    vvvx += u1 * y1 * t
+    vuvx += p1 * w1 * t
+    t = vx[8]
+    vi += u1 * v2_ * t
+    vux += p1 * v2_ * t
+    vvx += u1 * w2 * t
+    vuux += q1 * v2_ * t
+    vvvx += u1 * y2 * t
+    vuvx += p1 * w2 * t
+    t = vx[9]
+    vi += u1 * v3_ * t
+    vux += p1 * v3_ * t
+    vvx += u1 * w3 * t
+    vuux += q1 * v3_ * t
+    vvvx += u1 * y3 * t
+    vuvx += p1 * w3 * t
+    t = vx[10]
+    vi += u1 * v4_ * t
+    vux += p1 * v4_ * t
+    vvx += u1 * w4 * t
+    vuux += q1 * v4_ * t
+    vvvx += u1 * y4 * t
+    vuvx += p1 * w4 * t
+    t = vx[11]
+    vi += u2 * v0_ * t
+    vux += p2 * v0_ * t
+    vvx += u2 * w0 * t
+    vuux += q2 * v0_ * t
+    vvvx += u2 * y0 * t
+    vuvx += p2 * w0 * t
+    t = vx[12]
+    vi += u2 * v1_ * t
+    vux += p2 * v1_ * t
+    vvx += u2 * w1 * t
+    vuux += q2 * v1_ * t
+    vvvx += u2 * y1 * t
+    vuvx += p2 * w1 * t
+    t = vx[13]
+    vi += u2 * v2_ * t
+    vux += p2 * v2_ * t
+    vvx += u2 * w2 * t
+    vuux += q2 * v2_ * t
+    vvvx += u2 * y2 * t
+    vuvx += p2 * w2 * t
+    t = vx[14]
+    vi += u2 * v3_ * t
+    vux += p2 * v3_ * t
+    vvx += u2 * w3 * t
+    vuux += q2 * v3_ * t
+    vvvx += u2 * y3 * t
+    vuvx += p2 * w3 * t
+    t = vx[15]
+    vi += u2 * v4_ * t
+    vux += p2 * v4_ * t
+    vvx += u2 * w4 * t
+    vuux += q2 * v4_ * t
+    vvvx += u2 * y4 * t
+    vuvx += p2 * w4 * t
+    t = vx[16]
+    vi += u3 * v0_ * t
+    vux += p3 * v0_ * t
+    vvx += u3 * w0 * t
+    vuux += q3 * v0_ * t
+    vvvx += u3 * y0 * t
+    vuvx += p3 * w0 * t
+    t = vx[17]
+    vi += u3 * v1_ * t
+    vux += p3 * v1_ * t
+    vvx += u3 * w1 * t
+    vuux += q3 * v1_ * t
+    vvvx += u3 * y1 * t
+    vuvx += p3 * w1 * t
+    t = vx[18]
+    vi += u3 * v2_ * t
+    vux += p3 * v2_ * t
+    vvx += u3 * w2 * t
+    vuux += q3 * v2_ * t
+    vvvx += u3 * y2 * t
+    vuvx += p3 * w2 * t
+    t = vx[19]
+    vi += u3 * v3_ * t
+    vux += p3 * v3_ * t
+    vvx += u3 * w3 * t
+    vuux += q3 * v3_ * t
+    vvvx += u3 * y3 * t
+    vuvx += p3 * w3 * t
+    t = vx[20]
+    vi += u3 * v4_ * t
+    vux += p3 * v4_ * t
+    vvx += u3 * w4 * t
+    vuux += q3 * v4_ * t
+    vvvx += u3 * y4 * t
+    vuvx += p3 * w4 * t
+    t = vx[21]
+    vi += u4 * v0_ * t
+    vux += p4 * v0_ * t
+    vvx += u4 * w0 * t
+    vuux += q4 * v0_ * t
+    vvvx += u4 * y0 * t
+    vuvx += p4 * w0 * t
+    t = vx[22]
+    vi += u4 * v1_ * t
+    vux += p4 * v1_ * t
+    vvx += u4 * w1 * t
+    vuux += q4 * v1_ * t
+    vvvx += u4 * y1 * t
+    vuvx += p4 * w1 * t
+    t = vx[23]
+    vi += u4 * v2_ * t
+    vux += p4 * v2_ * t
+    vvx += u4 * w2 * t
+    vuux += q4 * v2_ * t
+    vvvx += u4 * y2 * t
+    vuvx += p4 * w2 * t
+    t = vx[24]
+    vi += u4 * v3_ * t
+    vux += p4 * v3_ * t
+    vvx += u4 * w3 * t
+    vuux += q4 * v3_ * t
+    vvvx += u4 * y3 * t
+    vuvx += p4 * w3 * t
+    t = vx[25]
+    vi += u4 * v4_ * t
+    vux += p4 * v4_ * t
+    vvx += u4 * w4 * t
+    vuux += q4 * v4_ * t
+    vvvx += u4 * y4 * t
+    vuvx += p4 * w4 * t
+    return vi, vux, vvx, vuux, vvvx, vuvx
+
+
 def compute_potential_derivatives(au, av, vx):
+    # Unrolled tensor-product sum.  The terms are added in exactly the
+    # same order as the original (i outer, j inner) loops, so the result
+    # is bit-for-bit identical while avoiding 25 loop iterations.
+    a1 = au[1]
+    a2 = au[2]
+    a3 = au[3]
+    a4 = au[4]
+    a5 = au[5]
+    b1 = av[1]
+    b2 = av[2]
+    b3 = av[3]
+    b4 = av[4]
+    b5 = av[5]
     ssum = 0.0
-    k = 0
-    for i in range(1, 6):
-        for j in range(1, 6):
-            k += 1
-            ssum += au[i] * av[j] * vx[k]
+    ssum += a1 * b1 * vx[1]
+    ssum += a1 * b2 * vx[2]
+    ssum += a1 * b3 * vx[3]
+    ssum += a1 * b4 * vx[4]
+    ssum += a1 * b5 * vx[5]
+    ssum += a2 * b1 * vx[6]
+    ssum += a2 * b2 * vx[7]
+    ssum += a2 * b3 * vx[8]
+    ssum += a2 * b4 * vx[9]
+    ssum += a2 * b5 * vx[10]
+    ssum += a3 * b1 * vx[11]
+    ssum += a3 * b2 * vx[12]
+    ssum += a3 * b3 * vx[13]
+    ssum += a3 * b4 * vx[14]
+    ssum += a3 * b5 * vx[15]
+    ssum += a4 * b1 * vx[16]
+    ssum += a4 * b2 * vx[17]
+    ssum += a4 * b3 * vx[18]
+    ssum += a4 * b4 * vx[19]
+    ssum += a4 * b5 * vx[20]
+    ssum += a5 * b1 * vx[21]
+    ssum += a5 * b2 * vx[22]
+    ssum += a5 * b3 * vx[23]
+    ssum += a5 * b4 * vx[24]
+    ssum += a5 * b5 * vx[25]
     return ssum
 
 
