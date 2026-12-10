@@ -2727,6 +2727,16 @@ def main(argv):
 
     if not options.get('noshown'):
         show_plot(scene, root, options.get('png'))
+    elif options.get('png'):
+        # Headless run that still asked for a picture: render the PNG
+        # directly instead of opening a window.
+        written = write_png(scene, options['png'])
+        if written:
+            say("\nThe plot has been written to:")
+            say("     %s" % os.path.abspath(written))
+        else:
+            say("\nPillow is not installed, so no PNG could be written.")
+            say("     python -m pip install pillow")
 
     return 0
 

@@ -125,6 +125,7 @@ class CathodeData:
         self.cj0 = None
         self.ci = None
         self.iqc = None
+        self.vqc = None
         self.kst = None
         self.etype = None
 
@@ -1198,12 +1199,15 @@ class SourceVSolver:
         self.cathode.cj0 = np.zeros(n_sub)
         self.cathode.ci = np.zeros(n_sub)
         self.cathode.iqc = np.zeros(n_sub, dtype=int)
+        self.cathode.vqc = np.zeros(n_sub, dtype=float)
         self.cathode.kst = np.zeros(n_sub, dtype=int)
         self.cathode.etype = ['N'] * n_sub
 
         self.cathode.arc[ic0 + 1] = 0.0
         self.cathode.rc[ic0 + 1] = 0.0
         self.cathode.sis[ic0 + 1] = 0.0
+        self.cathode.iqc[ic0 + 1] = self.il
+        self.cathode.vqc[ic0 + 1] = 1.0
 
         ic = ic0
         warc = 0.0
@@ -1244,6 +1248,10 @@ class SourceVSolver:
                 self.cathode.arc[ic] = warc
                 self.cathode.rc[ic] = rk
                 self.cathode.zc[ic] = zk
+                if 2 * (i_semi // 2) == i_semi:
+                    self.cathode.vqc[ic] = 0.0 - float(kt - k) / float(kt)
+                else:
+                    self.cathode.vqc[ic] = 1.0 - float(kt - k) / float(kt)
                 self.cathode.iqc[ic] = (i_semi + 1) // 2
                 ic -= 1
 
@@ -2693,53 +2701,250 @@ class SourceVSolver:
             self._write_fcs_file()
         self._write_pot_file()
 
+    # -------------------------------------------------------------------------
+    # Exact port of C write_out_source_parameters()  (SOURCEV.cpp)
+    # -------------------------------------------------------------------------
+
     def _write_par_file(self):
-        par_path = f"{self.param.root}.par"
-        is_um = (self.param.units == 'u')
-        u_scale = 1.0e6 if is_um else 1.0e3
-        u_label = "Z(microns)" if is_um else "Z(millimetres)"
+        p = self.param
+        par_path = f"{p.root}.par"
+        is_um = (p.units == 'u')
+        us = 1.0e6 if is_um else 1.0e3
 
         with open(par_path, "w", encoding="utf-8") as f:
-            f.write(f" {self.param.titlee}\n")
-            if self.param.m == 1:
-                f.write(f" {self.param.titlem}\n")
-            f.write("\n Axial potential distribution in electron source\n\n")
-            f.write(f"      {u_label:>14s}            V(Volts)\n\n")
 
+            # ---------- titles and axial potential distribution ----------
+            f.write(f"{p.titlee}\n")
+            if p.m == 1:
+                f.write(f"{p.titlem}\n\n")
+            else:
+                f.write("\n\n")
+
+            f.write("Axial potential distribution in electron source\n\n")
+            if is_um:
+                f.write("      Z(microns)            V(Volts)\n\n")
+            else:
+                f.write("  Z(millimetres)            V(Volts)\n\n")
+
+            ip1 = self.ip - 1
             for j in range(self.jp):
-                z_disp = self.Z[j, self.ip - 1] * u_scale
-                v_ax = self.V[j, self.ip - 1]
+                z_ax = self.Z[j, ip1]
+                v_ax = self.V[j, ip1]
                 if is_um:
-                    f.write(f" {z_disp:15.6f}{v_ax:20.11e}\n")
+                    f.write(f" {z_ax * 1.0e6:15.6f}{v_ax:20.11e}\n")
                 else:
-                    f.write(f" {z_disp:15.9f}{v_ax:20.11e}\n")
+                    f.write(f" {z_ax * 1.0e3:15.9f}{v_ax:20.11e}\n")
 
-            f.write("\n" + "-" * 70 + "\n")
-            f.write(" Main Source Parameters :\n\n")
-            sym_str = "Rotational symmetry" if self.param.sym == 1 else "Planar symmetry"
-            f.write(f" Symmetry                 : {sym_str}\n")
-            f.write(f" Units                    : {'microns' if is_um else 'millimetres'}\n")
-            f.write(f" Energy Spread       (eV) : {self.param.dv:12.5f}\n")
-            f.write(f" Relativistic Effect      : {'ON' if self.param.eps0 > 0 else 'OFF'}\n")
-            f.write(f" Space Charge Effect      : {'ON' if self.param.lp == 'p' else 'OFF'}\n")
+            # C: fputs("                     ...(50 spaces)...") then the marker
+            f.write(" " * 50)
+            f.write(" " * 26 + "1\n\n\n 1111\n\n")
 
-            if self.param.el == 0:
-                f.write("\n Computed Results :\n\n")
-                f.write(f" Total Emission Current   = {self.cathode.cur * 1.0e6:15.6f} uA\n")
-                f.write(f" Max Emission Radius      = {self.cathode.redge * u_scale:15.6f} {'um' if is_um else 'mm'}\n")
-                if self.param.lp == 'p':
-                    f.write(f" Current Convergence Err  = {self.cathode.err_cur * 100.0:15.6f} %\n")
-                    f.write(f" Envelope Convergence Err = {self.err_ren * 100.0:15.6f} %\n")
+            # ---------- main source / lens parameters ----------
+            if p.el == 1:
+                f.write("Main Electrostatic Lens Parameters :\n\n")
+            else:
+                f.write("Main Source Parameters :\n\n")
 
-                if self.param.joutput == 1 and self.cathode.arc is not None:
-                    f.write("\n Cathode Current Density Distribution :\n")
-                    f.write("    Arc Length        Radius     J_cathode (A/cm**2)   Mode\n")
-                    kt = self.cathode.kt
-                    ip1 = self.ip - 1
-                    ic_end = max(1, self.cathode.ic0)
-                    for idx in range(ip1 * kt, ic_end - 1, -max(1, kt // 4)):
-                        f.write(f" {self.cathode.arc[idx]*u_scale:13.6f} {self.cathode.rc[idx]*u_scale:13.6f}"
-                                f" {self.cathode.cj[idx]*1e-4:19.6e}      {self.cathode.etype[idx]}\n")
+            f.write("\nInput Data:\n-----------\n\n")
+
+            if p.sym == 1:
+                f.write("Rotational Symmetry Lens\n\n" if p.el else "Rotational Symmetry Source\n\n")
+            else:
+                f.write("Planar Symmetry Lens\n\n" if p.el else "Planar Symmetry Source\n\n")
+
+            if p.units == 'm':
+                f.write("Units          millimetres\n\n")
+            else:
+                f.write("Units          microns\n\n")
+
+            # cathode / emission data
+            if p.el == 0:
+                if p.icat == 'y':
+                    for n in range(1, self.cathode.num + 1):
+                        i1 = (self.cathode.it[n][1] + 1) // 2
+                        i2 = (self.cathode.it[n][2] + 1) // 2
+                        f.write("\n   Cathode Region (Mesh Line Number)    = "
+                                f"{i1:6d}{i2:6d}\n\n")
+                        if self.cathode.cjab[n] > 0.0:
+                            f.write("   Emission Ability           (A/cm**2) = "
+                                    f"{self.cathode.cjab[n] * 1.0e-4:12.3f}\n")
+                        else:
+                            f.write("   Temperature                      (K) = "
+                                    f"{self.cathode.tc[n]:12.3f}\n")
+                            f.write("   Work Function                   (eV) = "
+                                    f"{self.cathode.w[n]:12.3f}\n")
+                            if p.electron == 'y':
+                                f.write("   Richardson Constant   (A/cm**2/K**2) = "
+                                        f"{self.cathode.a[n] * 1.0e-4:12.3f}\n")
+
+                    if p.gion == 'y':
+                        f.write("\nGas Ion Emission:\n")
+                        f.write(f"\n   Ion Charge                           = {p.eion:9.3f} of proton")
+                        f.write(f"\n   Ion Mass                             = {p.mion:9.3f} of proton")
+                        f.write(f"\n   Ionisation Potential             (V) = {p.vion:9.3f}")
+                        f.write(f"\n   Emission Constant          (A/cm**2) = {p.aion:11.3e}\n\n")
+                else:
+                    lm = self.lmis
+                    f.write("Liquid Metal Ion Emission:\n")
+                    f.write(f"\n   Ion Charge                           = {p.eion:9.3f} of proton")
+                    f.write(f"\n   Ion Mass                             = {p.mion:9.3f} of proton")
+                    f.write(f"\n   Temperature              (degrees K) = {lm.t:9.3f}")
+                    f.write(f"\n   Ionisation Potential             (V) = {lm.vi:9.3f}")
+                    f.write(f"\n   Work Function                   (eV) = {lm.w:9.3f}")
+                    f.write(f"\n   Heat of Evaporation             (eV) = {lm.h:9.3f}")
+                    if lm.cur > 0.0:
+                        f.write(f"\n   Emission Current (Required)     (uA) = {lm.cur * 1.0e6:9.3f}")
+                    f.write(f"\n   LMIS Coefficient           (A/cm**2) = {lm.coef * 1.0e-4:11.3e}\n\n")
+
+                f.write(f"\nEmission_edge_definition                = {p.pedge:12.3f}\n\n")
+
+            f.write(f"Energy Spread                      (eV) = {p.dv:13.4f}\n\n")
+
+            if p.eps0 == 0.0:
+                f.write("Relativistic Effect                     =       OFF\n\n")
+            else:
+                f.write("Relativistic Effect                     =       ON\n\n")
+
+            if p.lp == 'l':
+                f.write("Space Charge Effect                     =       OFF\n\n")
+            else:
+                f.write("Space Charge Effect                     =       ON\n")
+                f.write(f"   Number of Rays (Used)                = {self.ray_lti:8d}\n")
+                f.write(f"   Time Step Factor                     = {p.dt:12.3f}\n\n")
+
+            if p.el == 1:
+                if p.units == 'm':
+                    f.write(f"Entrance Plane                     (mm) = {self.zenread * 1.0e3:12.3f}\n\n")
+                else:
+                    f.write(f"Entrance Plane                     (um) = {self.zenread * 1.0e6:12.3f}\n\n")
+
+            if p.units == 'm':
+                f.write(f"Exit Plane                         (mm) = {self.zexit * 1.0e3:12.3f}\n\n")
+            else:
+                f.write(f"Exit Plane                         (um) = {self.zexit * 1.0e6:12.3f}\n\n")
+
+            if p.m:
+                f.write("Magnetic Lens\n\n")
+                if p.units == 'm':
+                    f.write(f"   Position                        (mm) = {self.mag.zml * 1.0e3:12.3f}\n")
+                else:
+                    f.write(f"   Position                        (um) = {self.mag.zml * 1.0e6:12.3f}\n")
+                f.write(f"   Excitation                      (AT) = {self.mag.at:12.3f}\n\n")
+
+            # ---------- computed results ----------
+            arc_length_min = None
+            arc_length_max = None
+
+            if p.el == 0:
+                f.write("\nComputed Results:\n-----------------\n\n")
+                f.write("\n")
+                if self.icutoff == 1:
+                    f.write("Emission current = 0\n")
+                else:
+                    cur = self.cathode.cur
+                    if p.sym:
+                        if cur < 1.0e-8:
+                            f.write(f"Total Emission Current             (pA) = {cur * 1.0e12:15.6f}\n\n")
+                        elif cur > 1.0e-2:
+                            f.write(f"Total Emission Current              (A) = {cur:15.6f}\n\n")
+                        else:
+                            f.write(f"Total Emission Current             (uA) = {cur * 1.0e6:15.6f}\n\n")
+                    else:
+                        if cur < 1.0e-8:
+                            f.write(f"Total Emission Current           (pA/M) = {cur * 2.0e12:15.6f}\n\n")
+                        elif cur > 1.0e-2:
+                            f.write(f"Total Emission Current            (A/M) = {cur * 2.0:15.6f}\n\n")
+                        else:
+                            f.write(f"Total Emission Current           (uA/M) = {cur * 2.0e6:15.6f}\n\n")
+
+                    self._set_emission_edge(p.pedge)
+                    arc_length_min = self.cathode.arc[self.cathode.icd]
+                    arc_length_max = self.cathode.arc[self.cathode.ic0]
+
+                    f.write(self._arc_length_line("Minimum Emission arc length", arc_length_min, "mm"))
+                    f.write(self._coord_line("              Z-Coordinates", self.cathode.zedge_min, "mm", False))
+                    f.write(self._coord_line("              R-Coordinates", self.cathode.redge_min, "mm", True))
+                    f.write(self._arc_length_line("Maximum Emission arc length", arc_length_max, "mm"))
+                    f.write(self._coord_line("              Z-Coordinates", self.cathode.zedge, "mm", False))
+                    f.write(self._coord_line("              R-Coordinates", self.cathode.redge, "mm", True))
+
+                    if p.lp != 'l':
+                        f.write("\nConvergence Errors:\n\n")
+                        f.write(f"Error of Current                        = {self.cathode.err_cur * 100.0:9.3f} %\n")
+                        f.write(f"Error of Envelope                       = {self.err_ren * 100.0:9.3f} %\n")
+            else:
+                if p.lp != 'l':
+                    f.write("\nConvergence Errors:\n\n")
+                    f.write(f"Error of Envelope                       = {self.err_ren * 100.0:9.3f} %\n")
+
+            # ---------- cathode emission current density distribution ----------
+            if p.joutput:
+                f.write("\n\nCathode Current Density Distribution:\n\n")
+                f.write("  Arc Length      Radius   J_cathode  Radial   R-Portion\n")
+
+                if arc_length_max is None:
+                    arc_length_max = 0.0
+                if arc_length_max > 1.0e-3:
+                    f.write("        (mm)        (mm)   (A/cm**2)    Mesh     in Mesh\n\n")
+                    sc = 1.0e3
+                elif arc_length_max < 1.0e-6:
+                    f.write("        (nm)        (nm)   (A/cm**2)    Mesh     in Mesh\n\n")
+                    sc = 1.0e9
+                else:
+                    f.write("        (um)        (um)   (A/cm**2)    Mesh     in Mesh\n\n")
+                    sc = 1.0e6
+
+                ic0 = self.cathode.ic0
+                icd = self.cathode.icd
+                self.cathode.cj[icd] = self.cathode.cj[icd - 1]
+
+                for i in range(icd, ic0 - 1, -1):
+                    cj0 = float(self.cathode.cj[i])
+                    if cj0 < 0.0:
+                        cj0 = 0.0
+                    arc0 = float(self.cathode.arc[i])
+                    rc0 = float(self.cathode.rc[i])
+                    i0 = self.cathode.iqc[i] if i <= ic0 else self.il
+                    v0 = self._cathode_vqc(i) if i <= ic0 else 1.0
+                    if cj0 < 1.0e6:
+                        f.write(f" {arc0 * sc:11.6f} {rc0 * sc:11.6f} {cj0 * 1.0e-4:11.6f}"
+                                f"  {i0:6d}  {v0:10.6f}\n")
+                    else:
+                        f.write(f" {arc0 * sc:11.6f} {rc0 * sc:11.6f} {cj0 * 1.0e-4:11.3f}"
+                                f"  {i0:6d}  {v0:10.6f}\n")
+
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _arc_length_line(label, value, default_unit):
+        """C: (>1e-3 -> mm) / (<1e-6 -> nm) / else um, single trailing newline."""
+        if value > 1.0e-3:
+            return f"{label}        (mm) = {value * 1.0e3:15.6f}\n"
+        if value < 1.0e-6:
+            return f"{label}        (nm) = {value * 1.0e9:15.6f}\n"
+        return f"{label}        (um) = {value * 1.0e6:15.6f}\n"
+
+    @staticmethod
+    def _coord_line(label, value, default_unit, double_nl):
+        """C: uses fabs() for the coordinate lines; optional extra newline."""
+        av = abs(value)
+        if av > 1.0e-3:
+            head, num = "        (mm) = ", value * 1.0e3
+        elif av < 1.0e-6:
+            head, num = "        (nm) = ", value * 1.0e9
+        else:
+            head, num = "        (um) = ", value * 1.0e6
+        return f"{label}{head}{num:15.6f}\n" + ("\n" if double_nl else "")
+
+    def _cathode_vqc(self, ic):
+        """Exact port of C's R-Portion-in-mesh factor (cathode.vqc[ic])."""
+        kt = self.cathode.kt
+        n = ic - 1
+        i_semi = n // kt + 1
+        k = kt - (n % kt)
+        if i_semi % 2 == 0:
+            return -(float(kt - k) / float(kt))
+        return float(k) / float(kt)
 
     def _write_pot_file(self):
         pot_path = f"{self.param.root}.pot"
@@ -2821,15 +3026,35 @@ def main():
     solver.write_out_results()
 
 
-if __name__ == "__main__":
+def _pause_before_exit():
+    """Only wait for Enter when attached to a real terminal (GUI/subprocess safe)."""
+    try:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        interactive = False
+    if not interactive:
+        return
+    try:
+        input("\n프로그램이 종료되었습니다. 창을 닫으려면 Enter 키를 누르세요...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _run_cli():
     try:
         main()
-    except SystemExit:
-        pass
+        code = 0
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
     except Exception:
         print("\n" + "=" * 65)
         print("[실행 중 오류 발생 - 아래 메시지를 확인해 주세요]")
         traceback.print_exc()
         print("=" * 65)
-    finally:
-        input("\n프로그램이 종료되었습니다. 창을 닫으려면 Enter 키를 누르세요...")
+        code = 1
+    _pause_before_exit()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(_run_cli())

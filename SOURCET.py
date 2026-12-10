@@ -1691,15 +1691,35 @@ def main():
     solver.compute_trajectories()
 
 
-if __name__ == "__main__":
+def _pause_before_exit():
+    """Only wait for Enter when attached to a real terminal (GUI/subprocess safe)."""
+    try:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        interactive = False
+    if not interactive:
+        return
+    try:
+        input("\n프로그램이 종료되었습니다. 창을 닫으려면 Enter 키를 누르세요...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _run_cli():
     try:
         main()
-    except SystemExit:
-        pass
+        code = 0
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
     except Exception:
         print("\n" + "=" * 65)
         print("[실행 중 오류 발생 - 아래 메시지를 확인해 주세요]")
         traceback.print_exc()
         print("=" * 65)
-    finally:
-        input("\n프로그램이 종료되었습니다. 창을 닫으려면 Enter 키를 누르세요...")
+        code = 1
+    _pause_before_exit()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(_run_cli())
