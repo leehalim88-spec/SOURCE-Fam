@@ -1,0 +1,158 @@
+<?xml version='1.0' encoding='utf-8' ?>
+<!-- C++Builder XML Project -->
+<PROJECT>
+  <MACROS>
+    <VERSION value="BCB.06.00"/>
+    <PROJECT value="Optics.exe"/>
+    <OBJFILES value="Optics.obj AberMain.obj ChildWin.obj about.obj AberIO.obj EleLens.obj 
+      MagLens.obj AberCOM.obj AberGRA.obj Deflector.obj FieldFEM.obj 
+      FieldBIO.obj FieldCDM.obj OpticsSplash.obj DynaForm.obj DynaEDForm.obj 
+      potCOM.obj IntImage.obj Display.obj InputEdit.obj PlotIcs.obj ResetPic.obj 
+      AberBatch.obj Unit_Overall.obj FeildBatch.obj GUIPlot.obj cpwin95.obj 
+      CPEPS.obj CPHPGL.obj CPPLOT.obj GUI_Security_Dummy.obj FC_Process.obj"/>
+    <RESFILES value="Optics.res"/>
+    <IDLFILES value=""/>
+    <DEFFILE value=""/>
+    <RESDEPEN value="$(RESFILES) AberMain.dfm ChildWin.dfm about.dfm OpticsSplash.dfm 
+      Display.dfm InputEdit.dfm PlotIcs.dfm ResetPic.dfm AberBatch.dfm 
+      Unit_Overall.dfm FeildBatch.dfm FC_Process.dfm"/>
+    <LIBFILES value=""/>
+    <LIBRARIES value="vcl.lib rtl.lib"/>
+    <SPARELIBS value="rtl.lib vcl.lib"/>
+    <PACKAGES value="vclx.bpi rtl.bpi vcl.bpi dbrtl.bpi vcldb.bpi bdertl.bpi vcldbx.bpi 
+      bcbsmp.bpi dclocx.bpi qrpt.bpi"/>
+    <PATHCPP value=".;"/>
+    <PATHPAS value=".;"/>
+    <PATHRC value=".;"/>
+    <PATHASM value=".;"/>
+    <DEBUGLIBPATH value="$(BCB)\lib\debug"/>
+    <RELEASELIBPATH value="$(BCB)\lib\release"/>
+    <LINKER value="ilink32"/>
+    <USERDEFINES value=""/>
+    <SYSDEFINES value="NO_STRICT"/>
+    <MAINSOURCE value="Optics.cpp"/>
+    <INCLUDEPATH value="&quot;C:\Program Files\Borland\CBuilder5\Projects\&quot;;:\progra~1\cbuild~1\Bin;$(BCB)\include;$(BCB)\include\vcl"/>
+    <LIBPATH value="&quot;C:\Program Files\Borland\CBuilder5\Projects\&quot;;C:\progra~1\cbuild~1\Bin\;$(BCB)\lib\obj;$(BCB)\lib"/>
+    <WARNINGS value="-w-par -w-8027 -w-8026"/>
+    <WARNOPTSTR value=""/>
+    <OTHERFILES value=""/>
+  </MACROS>
+  <OPTIONS>
+    <CFLAG1 value="-Od -H=c:\PROGRA~1\borland\CBUILD~1\lib\vcl60.csm -Hc -Vx -Ve -Tkh30000 
+      -X- -r- -a8 -b- -k- -y -v -vi- -c -tW -tWM"/>
+    <PFLAGS value="-$YD -$W -$O- -$A8 -v -M -JPHNE"/>
+    <RFLAGS value=""/>
+    <AFLAGS value="/mx /w2 /zd"/>
+    <LFLAGS value="-D&quot;&quot; -aa -Tpe -x -Gn -v"/>
+    <OTHERFILES value=""/>
+  </OPTIONS>
+  <LINKER>
+    <ALLOBJ value="c0w32.obj $(OBJFILES)"/>
+    <ALLRES value="$(RESFILES)"/>
+    <ALLLIB value="$(LIBFILES) $(LIBRARIES) import32.lib cp32mt.lib"/>
+    <OTHERFILES value=""/>
+  </LINKER>
+  <FILELIST>
+      <FILE FILENAME="Optics.cpp" FORMNAME="" UNITNAME="Optics" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="AberMain.cpp" FORMNAME="OpticsAber" UNITNAME="AberMain" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="ChildWin.cpp" FORMNAME="MDIChild" UNITNAME="ChildWin" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="Optics.res" FORMNAME="" UNITNAME="Optics" CONTAINERID="ResTool" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="about.cpp" FORMNAME="AboutBox" UNITNAME="about" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="AberIO.cpp" FORMNAME="" UNITNAME="AberIO" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="EleLens.cpp" FORMNAME="" UNITNAME="EleLens" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="MagLens.cpp" FORMNAME="" UNITNAME="MagLens" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="AberCOM.cpp" FORMNAME="" UNITNAME="AberCOM" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="AberGRA.cpp" FORMNAME="" UNITNAME="AberGRA" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="Deflector.cpp" FORMNAME="" UNITNAME="Deflector" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="FieldFEM.cpp" FORMNAME="" UNITNAME="FieldFEM" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="FieldBIO.cpp" FORMNAME="" UNITNAME="FieldBIO" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="FieldCDM.cpp" FORMNAME="" UNITNAME="FieldCDM" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="OpticsSplash.cpp" FORMNAME="MEBS_Optics" UNITNAME="OpticsSplash" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="DynaForm.cpp" FORMNAME="" UNITNAME="DynaForm" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="DynaEDForm.cpp" FORMNAME="" UNITNAME="DynaEDForm" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="potCOM.cpp" FORMNAME="" UNITNAME="potCOM" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="IntImage.cpp" FORMNAME="" UNITNAME="IntImage" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="Display.cpp" FORMNAME="DisplayForm" UNITNAME="Display" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="InputEdit.cpp" FORMNAME="EditForm" UNITNAME="InputEdit" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="PlotIcs.cpp" FORMNAME="IcsForm" UNITNAME="PlotIcs" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="ResetPic.cpp" FORMNAME="ResetPicture" UNITNAME="ResetPic" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="AberBatch.cpp" FORMNAME="AberBatch_Form" UNITNAME="AberBatch" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="Unit_Overall.cpp" FORMNAME="UnitOverall_Form" UNITNAME="Unit_Overall" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="FeildBatch.cpp" FORMNAME="FieldBatch_Form" UNITNAME="FeildBatch" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="GUIPlot.cpp" FORMNAME="" UNITNAME="GUIPlot" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="cpwin95.cpp" FORMNAME="" UNITNAME="cpwin95" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="CPEPS.CPP" FORMNAME="" UNITNAME="CPEPS" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="CPHPGL.CPP" FORMNAME="" UNITNAME="CPHPGL" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="CPPLOT.CPP" FORMNAME="" UNITNAME="CPPLOT" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="GUI_Security_Dummy.cpp" FORMNAME="" UNITNAME="GUI_Security_Dummy" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+      <FILE FILENAME="FC_Process.cpp" FORMNAME="FCP_Form" UNITNAME="FC_Process" CONTAINERID="CCompiler" DESIGNCLASS="" LOCALCOMMAND=""/>
+  </FILELIST>
+  <BUILDTOOLS>
+  </BUILDTOOLS>
+
+  <IDEOPTIONS>
+[Version Info]
+IncludeVerInfo=0
+AutoIncBuild=0
+MajorVer=1
+MinorVer=0
+Release=0
+Build=0
+Debug=0
+PreRelease=0
+Special=0
+Private=0
+DLL=0
+Locale=2057
+CodePage=1252
+
+[Version Info Keys]
+CompanyName=
+FileDescription=
+FileVersion=1.0.0.0
+InternalName=
+LegalCopyright=
+LegalTrademarks=
+OriginalFilename=
+ProductName=
+ProductVersion=1.0.0.0
+Comments=
+
+[HistoryLists\hlIncludePath]
+Count=4
+Item0=C:\Program Files\Borland\CBuilder5\Projects\;:\progra~1\cbuild~1\Bin;$(BCB)\include;$(BCB)\include\vcl
+Item1=C:\Program Files\Borland\CBuilder5\Projects;:\progra~1\cbuild~1\Bin;$(BCB)\include;$(BCB)\include\vcl
+Item2=:\progra~1\cbuild~1\Bin;$(BCB)\include;$(BCB)\include\vcl
+Item3=c::\progra~1\cbuild~1\Bin;$(BCB)\include;$(BCB)\include\vcl
+
+[HistoryLists\hlLibraryPath]
+Count=4
+Item0=C:\Program Files\Borland\CBuilder5\Projects\;C:\progra~1\cbuild~1\Bin\;$(BCB)\lib\obj;$(BCB)\lib
+Item1=C:\Program Files\Borland\CBuilder5\Projects;C:\progra~1\cbuild~1\Bin\;$(BCB)\lib\obj;$(BCB)\lib
+Item2=..\..\progra~1\cbuild~1\Bin;$(BCB)\lib\obj;$(BCB)\lib
+Item3=c:\progra~1\cbuild~1\Bin;$(BCB)\lib\obj;$(BCB)\lib
+
+[HistoryLists\hlDebugSourcePath]
+Count=1
+Item0=$(BCB)\source\vcl
+
+[Debugging]
+DebugSourceDirs=$(BCB)\source\vcl
+
+[Parameters]
+RunParams=
+Launcher=
+UseLauncher=0
+DebugCWD=
+HostApplication=
+RemoteHost=
+RemotePath=
+RemoteLauncher=
+RemoteCWD=
+RemoteDebug=0
+
+[Compiler]
+ShowInfoMsgs=0
+LinkDebugVcl=0
+  </IDEOPTIONS>
+</PROJECT>
