@@ -1671,11 +1671,16 @@ def root_of(path: str) -> str:
     return base[:dot] if dot >= 0 else os.path.splitext(base)[0]
 
 
-def run(path: str, outdir: str | None = None, verbose: bool = False):
+def run(path: str, outdir: str | None = None, verbose: bool = False,
+        progress=None):
     """Replicate ``MLensClick``: mesh .dat -> .axb (+ .pot).
 
     Returns a dict with ``axb``/``pot`` paths plus the mesh metadata, which is
     the interface ``run_tests.py`` consumes.
+
+    ``progress`` is an optional ``callback(nit, eps)`` invoked on every ICCG
+    cycle.  The GUI needs it: a 160x740 mesh takes ~90 s of pure Python, and
+    without a heartbeat the window looks frozen while it is actually working.
     """
     mesh = set_fem_mesh(path)
     outdir = outdir or os.path.dirname(os.path.abspath(path))
@@ -1689,14 +1694,19 @@ def run(path: str, outdir: str | None = None, verbose: bool = False):
               % (mesh.inc, mesh.pot_output, mesh.symmetry,
                  mesh.i1, mesh.j1, mesh.section))
 
-    def progress(nit, eps):
+    # NOTE: this used to be ``def progress(...)`` which shadowed the
+    # ``progress`` argument above, so the caller's callback was silently
+    # dropped and a long solve reported nothing at all - the GUI looked hung.
+    def _report(nit, eps):
+        if progress is not None:
+            progress(nit, eps)
         if verbose and (nit % 50 == 0):
             print("   ICCG cycle %4d  error %.3e" % (nit, eps))
 
     if mesh.inc == "Lens Polepiece":
-        res = compute_lens_polepiece_field(mesh, progress)
+        res = compute_lens_polepiece_field(mesh, _report)
     elif mesh.inc in ("Lens Circuit", "Lens Coil"):
-        res = compute_lens_circuit_field(mesh, progress)
+        res = compute_lens_circuit_field(mesh, _report)
     else:
         raise OpticsError(": mesh type %r not ported yet" % mesh.inc)
 

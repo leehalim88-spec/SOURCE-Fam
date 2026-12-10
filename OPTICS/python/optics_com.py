@@ -328,6 +328,64 @@ def resolve_case_insensitive(name: str, search_dirs=None):
     return None
 
 
+# Optional message sink used while a missing field file has to be generated on
+# the fly.  This mirrors TOpticsAber::FieldRun_ButtonClick, which computes the
+# field from the mesh .dat before the column run.
+_FIELD_LOG = None
+
+
+def set_field_log(fn):
+    """Route notes about auto-generated field files somewhere (e.g. a GUI log)."""
+    global _FIELD_LOG
+    _FIELD_LOG = fn
+
+
+def _flog(msg):
+    if _FIELD_LOG is not None:
+        try:
+            _FIELD_LOG(msg)
+        except Exception:
+            pass
+
+
+def _auto_compute_field(name, search_dirs=None):
+    """Build ``<root>.axb`` from ``<root>.dat`` when the field file is missing.
+
+    The original program computes the axial field before the column run, so a
+    user only has to supply the ``.DAT`` plus the mesh ``.dat`` files.  This
+    reproduces that for magnetic lenses (polepiece / circuit / coil).
+    """
+    root = os.path.splitext(os.path.basename(name))[0]
+    dirs = list(search_dirs or [])
+    mesh_path = resolve_case_insensitive(root + ".dat", dirs)
+    if mesh_path is None:
+        return None
+    try:
+        import optics_fem
+    except Exception:
+        return None
+
+    _flog("Field file '%s' is missing -> computing it from %s"
+          % (os.path.basename(name), os.path.basename(mesh_path)))
+
+    last = [0]
+
+    def cb(nit, eps):
+        if nit - last[0] >= 10:
+            last[0] = nit
+            _flog("    ICCG %4d cycles   error %.2e" % (nit, eps))
+
+    try:
+        res = optics_fem.run(mesh_path, progress=cb)
+    except Exception as exc:
+        _flog("    field computation failed: %s" % exc)
+        return None
+
+    _flog("    -> %s   (Ampturns = %.2f, ICCG %d cycles)"
+          % (os.path.basename(res["axb"]), res["mlens_ex"], res["niter"]))
+    return res["axb"]
+
+
 def read_text_file(path: str) -> str:
     """Decode like the C++ ``fopen(.., "r")`` + ``fgets`` on cp949 Windows."""
     raw = open(path, "rb").read()
@@ -388,6 +446,12 @@ class MagLens:
     def read_b(self, i: int, search_dirs=None):
         name = self.FileName.lower()
         path = resolve_case_insensitive(name, search_dirs)
+        if path is None:
+            # The original computes the axial field before the column run, so
+            # the user only has to supply the mesh .dat.  Do the same here
+            # instead of failing with "Can't open file".
+            if _auto_compute_field(name, search_dirs) is not None:
+                path = resolve_case_insensitive(name, search_dirs)
         if path is None:
             raise OpticsError(": Can't open file: " + name)
         lines = read_text_file(path).split("\n")

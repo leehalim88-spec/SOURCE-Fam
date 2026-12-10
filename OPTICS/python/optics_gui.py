@@ -84,7 +84,19 @@ class FieldWorker(QThread):
 
     def run(self):
         try:
-            res = optics_fem.run(self.path, self.outdir, verbose=False)
+            # A 160x740 mesh needs ~90 s of pure Python, so report every ICCG
+            # cycle.  Without this heartbeat the window looks frozen and the
+            # disabled Compute Field button seems like a bug.
+            last = [0]
+
+            def progress(nit, eps):
+                if nit - last[0] >= 10 or nit <= 5:
+                    last[0] = nit
+                    self.log.emit("    ICCG %4d cycles   error %.2e"
+                                  % (nit, eps))
+
+            res = optics_fem.run(self.path, self.outdir, verbose=False,
+                                 progress=progress)
             self.log.emit("  iterations = %d   eps = %.3e" %
                           (res.get("niter", 0), res.get("eps", 0.0)))
             self.done.emit(res)
@@ -103,12 +115,16 @@ class TraceWorker(QThread):
 
     def run(self):
         try:
+            # Route "field file missing -> computing" notes to the window log.
+            optics_com.set_field_log(self.log.emit)
             tr = optics_trace.trace(self.path)
             for line in tr.log:
                 self.log.emit(line)
             self.done.emit(tr)
         except Exception:
             self.failed.emit(str(sys.exc_info()[1]), traceback.format_exc())
+        finally:
+            optics_com.set_field_log(None)
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +410,23 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
 
+        # ---- one-click run: column .DAT -> results (computes fields if needed)
+        g0 = QGroupBox("Quick Start  (.DAT -> results, auto-computes fields)")
+        l0 = QVBoxLayout(g0)
+        self.run_all_btn = QPushButton("\u25b6  Run Everything")
+        self.run_all_btn.setMinimumHeight(34)
+        f = QFont(self.run_all_btn.font())
+        f.setBold(True)
+        self.run_all_btn.setFont(f)
+        self.run_all_btn.clicked.connect(self.run_everything)
+        l0.addWidget(self.run_all_btn)
+        tip = QLabel("Just pick the column .DAT - the mesh .dat files are found\n"
+                     "in the same folder and .axb is computed automatically.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#8b96ab;")
+        l0.addWidget(tip)
+        lay.addWidget(g0)
+
         # ---- stage 1 : field calculation
         g1 = QGroupBox("1. Field Calculation  (root.dat -> root.axb/.pot)")
         l1 = QVBoxLayout(g1)
@@ -531,6 +564,21 @@ class MainWindow(QMainWindow):
                 self.p_v.plot([v * 1e3 for v in z], va, "r-")
         except Exception:
             pass
+
+    # -- one-click pipeline -------------------------------------------------
+    def run_everything(self):
+        """Pick a column .DAT and run the whole job.
+
+        Mirrors ``FieldRun_ButtonClick``: the field files are computed from the
+        mesh ``.dat`` files when they are missing, then the column is traced.
+        """
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select the column .DAT", "",
+            "Column files (*.DAT *.dat);;All (*)")
+        if not path:
+            return
+        self.col_row.set_path(path)
+        self.run_column()
 
     # -- stage 2 ------------------------------------------------------------
     def open_column(self):
