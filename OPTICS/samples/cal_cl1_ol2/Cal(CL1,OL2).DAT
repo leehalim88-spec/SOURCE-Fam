@@ -1,0 +1,47 @@
+Title                  Vr mode LaB6
+
+Output Paraxial Rays on
+Terminal Display on
+Lens Properties on
+Output Abs Along z off
+Interval Adjustable on
+Number of Intervals            2000
+//Radial Slope of wb	S_r
+//Circum Slope of wb	S_c
+Cathode Lens on
+//Virtual Aperture Plane        -5
+Source Size			 913
+Object Plane           -399.74
+
+//Image Planes Z1 Z2 Z3 ...
+Image Plane             -224.08 5.09//375.5
+//Asymptotic Object Plane	Z1
+//Asymptotic Image Plane	Z1
+/Number of Intermediate	
+//Crossover
+//Aperture Angle ai
+//Aperture Angle at Object Plane	a0
+Real Aperture Diameter 0.03
+Real Aperture Plane            -172.24 //365.5//228.7//298//171.35
+//Shaped Beam (at Image Plane) FBi
+//Shaped Beam at Object Plane FBo
+//Main Field 1
+//Sub Field 10
+//Tertiary Field FT
+Beam Voltage 10000
+Energy Spread 0.55
+//Real Aperture Plane Za
+ 
+ 
+Electrostatic Lens
+//  position  scale factor section  V1  V2  filename
+    //0  1  1   800 500 1000 Gun__SUP_Ext_Anode.axv 
+    //12.4  1  1 1 1 Gun(dt100).axv 
+    //12.4  1  1  2000 2000   Gun(dt200).axv 
+    //12.4  1  1  500 2000   Gun(dt300).axv 
+Magnetic Lens
+//  position   strength          scale factor        section         filename
+        -226.3          1                 1                  1           cl1.axb
+        -14.64         1                 1                  2               ol2.axb
+        //155.5        1                 1                  1           ol_ms.axb
+ 
