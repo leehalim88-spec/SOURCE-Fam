@@ -15,3 +15,9 @@ __pycache__/
 
 # ...and the golden brightness tables used by verify_sourceb.py
 !expected/*.bri
+
+# The OPTICS sub-project keeps its own sample data and reference output
+# (field functions .axb/.axv/.axf, .pot, .opt, .ray ...), which must be
+# versioned for the differential tests.
+!OPTICS/samples/*
+!OPTICS/expected/*
