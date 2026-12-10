@@ -44,9 +44,19 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-import optics_fem
-import optics_com
-import optics_trace
+# The three engine modules must sit in the same folder as this file.  If one of
+# them is missing (a very common mistake when only optics_gui.py is copied) the
+# import below raises and, when launched by double-click, the console-less
+# process dies before any window appears.  Catch it here so the user gets told
+# exactly what is wrong instead of seeing the window flash and vanish.
+ENGINE_IMPORT_ERROR = None
+try:
+    import optics_fem
+    import optics_com
+    import optics_trace
+except Exception:                                   # pragma: no cover
+    ENGINE_IMPORT_ERROR = traceback.format_exc()
+    optics_fem = optics_com = optics_trace = None
 
 APP_TITLE = "MEBS OPTICS (GUI v2) - Python"
 RAD = 180.0 / 3.141592653589793
@@ -677,6 +687,21 @@ def main(argv=None):
     sys.excepthook = _excepthook
 
     app = QApplication(argv)
+
+    # Missing engine module -> tell the user instead of dying silently.
+    if ENGINE_IMPORT_ERROR is not None:
+        _log_crash(ENGINE_IMPORT_ERROR)
+        QMessageBox.critical(
+            None, "OPTICS - file missing",
+            "The calculation modules could not be loaded.\n\n"
+            "optics_gui.py must sit in the SAME FOLDER as these three files:\n"
+            "    optics_com.py\n"
+            "    optics_trace.py\n"
+            "    optics_fem.py\n\n"
+            "Folder checked: %s\n\n%s"
+            % (os.path.dirname(os.path.abspath(__file__)),
+               ENGINE_IMPORT_ERROR.strip().splitlines()[-1]))
+        return 1
 
     try:
         win = MainWindow()
