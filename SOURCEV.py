@@ -2904,8 +2904,11 @@ class SourceVSolver:
                         cj0 = 0.0
                     arc0 = float(self.cathode.arc[i])
                     rc0 = float(self.cathode.rc[i])
-                    i0 = self.cathode.iqc[i] if i <= ic0 else self.il
-                    v0 = self._cathode_vqc(i) if i <= ic0 else 1.0
+                    # C reads cathode.iqc[i] / cathode.vqc[i] directly for
+                    # every row; the array already holds the radial mesh
+                    # number and the R-portion factor for all i >= ic0.
+                    i0 = int(self.cathode.iqc[i])
+                    v0 = float(self.cathode.vqc[i])
                     if cj0 < 1.0e6:
                         f.write(f" {arc0 * sc:11.6f} {rc0 * sc:11.6f} {cj0 * 1.0e-4:11.6f}"
                                 f"  {i0:6d}  {v0:10.6f}\n")
