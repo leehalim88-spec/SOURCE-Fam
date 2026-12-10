@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 
 # numpy is only needed by the FEM field solver.  The column stage
@@ -158,14 +159,155 @@ def check_valid_data(tok: str) -> bool:
 # --------------------------------------------------------------------------
 # Input file loading (ChildWin.cpp)
 # --------------------------------------------------------------------------
-def load_data_lines(path: str):
-    """Read a mesh .dat the way ``RichEdit1->Lines`` does.
+# RTF destinations whose *contents* are metadata, not document text.  A real
+# TRichEdit drops them; so do we, otherwise the font/colour tables leak into
+# the first data line and every keyword lookup fails.
+_RTF_SKIP_DESTS = frozenset([
+    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header",
+    "headerl", "headerr", "headerf", "footer", "footerl", "footerr",
+    "footerf", "listtable", "listoverridetable", "rsidtbl", "generator",
+    "themedata", "colorschememapping", "datastore", "latentstyles",
+    "xmlnstbl", "filetbl", "revtbl", "fldinst", "bkmkstart", "bkmkend",
+])
 
-    Returns the ``Trim``-ed lines.  A file that does not end with a newline
-    simply yields its final line; the C++ relies on ``data_line[count]``
-    reading back as the empty string, which the empty tail element models.
+_RTF_SYM = {
+    "par": "\n", "line": "\n", "row": "\n", "sect": "\n", "page": "\n",
+    "tab": "\t", "cell": "\t", "emdash": "\u2014", "endash": "\u2013",
+    "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
+    "rdblquote": "\u201d", "bullet": "\u2022", "emspace": " ",
+    "enspace": " ", "qmspace": " ", "~": " ", "_": "-",
+}
+
+
+def _strip_rtf(text: str) -> str:
+    """Turn a WordPad/Word RTF document into the plain text TRichEdit shows.
+
+    The original program loads every ``.DAT`` through a ``TRichEdit`` control,
+    which silently parses RTF: a user who saves the input with WordPad hands
+    the program an RTF document and it still works.  On Linux the raw file
+    would otherwise be parsed as data (``{\\rtf1\\ansi ...``) and every keyword
+    (OBJECT PLANE, ...) would be missed, so the RTF is decoded properly here.
     """
-    raw = open(path, "rb").read()
+    if "{\\rtf" not in text[:4096]:
+        return text
+
+    hexbuf = bytearray()
+
+    def flush_hex():
+        """Emit buffered ``\\'hh`` bytes as text (cp949 = Korean Windows ANSI)."""
+        if not hexbuf:
+            return ""
+        s = bytes(hexbuf).decode("cp949", "replace")
+        hexbuf.clear()
+        return s
+
+    out = []
+    # stack of "skip" flags; a new group inherits its parent's state
+    stack = [False]
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+
+        if ch == "{":
+            stack.append(stack[-1])
+            i += 1
+            # a group that opens with \* is an "ignorable destination"
+            if text[i:i + 2] == "\\*":
+                stack[-1] = True
+            continue
+        if ch == "}":
+            out.append(flush_hex())
+            if len(stack) > 1:
+                stack.pop()
+            i += 1
+            continue
+        if ch != "\\":
+            if not stack[-1]:
+                s = flush_hex()
+                if s:
+                    out.append(s)
+                out.append(ch)
+            i += 1
+            continue
+
+        # ---- backslash: control word / control symbol
+        i += 1
+        if i >= n:
+            break
+        c = text[i]
+
+        if c.isalpha():
+            j = i
+            while j < n and text[j].isalpha():
+                j += 1
+            word = text[i:j].lower()
+            # optional numeric parameter (may be signed)
+            k = j
+            if k < n and (text[k] == "-" or text[k].isdigit()):
+                if text[k] == "-":
+                    k += 1
+                while k < n and text[k].isdigit():
+                    k += 1
+            param = text[j:k]
+            i = k
+            # the single delimiting space belongs to the control word
+            if i < n and text[i] == " ":
+                i += 1
+
+            if word == "u" and param:
+                ch_val = int(param) % 65536
+                if not stack[-1]:
+                    out.append(flush_hex())
+                    out.append(chr(ch_val))
+                # a \uN may be followed by a fallback char to swallow
+                if i < n and text[i] == "?":
+                    i += 1
+                continue
+            if word in _RTF_SKIP_DESTS:
+                stack[-1] = True
+                continue
+            if stack[-1]:
+                continue
+            s = flush_hex()
+            if s:
+                out.append(s)
+            out.append(_RTF_SYM.get(word, ""))
+            continue
+
+        # control symbols
+        i += 1
+        if c == "'":
+            if i + 2 <= n:
+                try:
+                    hexbuf.append(int(text[i:i + 2], 16))
+                except ValueError:
+                    pass
+                i += 2
+            continue
+        if c == "*":
+            stack[-1] = True
+            continue
+        if c in "\\{}":
+            out.append(flush_hex())
+            out.append(c)
+            continue
+        if c == "-":
+            continue
+        if c == "~":
+            out.append(flush_hex())
+            out.append(" ")
+            continue
+        # anything else (\n \r \t ...) is a formatting control -> ignore
+        if not stack[-1]:
+            out.append(flush_hex())
+        continue
+
+    out.append(flush_hex())
+    return "".join(out).replace("\x00", "")
+
+
+def decode_input_bytes(raw: bytes) -> str:
+    """Decode a ``.DAT`` the way ``RichEdit1->Lines`` presents it (RTF aware)."""
     for enc in ("utf-8", "cp949", "latin-1"):
         try:
             text = raw.decode(enc)
@@ -174,7 +316,18 @@ def load_data_lines(path: str):
             continue
     else:  # pragma: no cover
         text = raw.decode("latin-1")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _strip_rtf(text)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def load_data_lines(path: str):
+    """Read a mesh .dat the way ``RichEdit1->Lines`` does.
+
+    Returns the ``Trim``-ed lines.  A file that does not end with a newline
+    simply yields its final line; the C++ relies on ``data_line[count]``
+    reading back as the empty string, which the empty tail element models.
+    """
+    text = decode_input_bytes(open(path, "rb").read())
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()

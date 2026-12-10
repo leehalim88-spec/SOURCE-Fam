@@ -185,16 +185,8 @@ def read_lines(path: str):
     string is appended so ``strings[count]`` (0-based, one past the last real
     line) reads back as ``""`` exactly as the C++ loops expect.
     """
-    raw = open(path, "rb").read()
-    for enc in ("utf-8", "cp949", "latin-1"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:  # pragma: no cover
-        text = raw.decode("latin-1")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    from optics_fem import decode_input_bytes
+    text = decode_input_bytes(open(path, "rb").read())
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
