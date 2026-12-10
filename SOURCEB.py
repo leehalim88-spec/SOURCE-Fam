@@ -402,6 +402,11 @@ def parse_numbers(s, start=0):
     return out
 
 
+# set when read_line() reached the end of the file, so a caller that
+# loops until it sees a particular number of values cannot spin for ever.
+_read_line_eof = False
+
+
 def read_line(unit, value=None):
     """Read the next line of data; return (nvalues, value) with 1-based data.
 
@@ -411,7 +416,9 @@ def read_line(unit, value=None):
     if value is None:
         value = [0.0] * 51
 
+    global _read_line_eof
     a = unit.readline()
+    _read_line_eof = (a == '')          # fgets returned NULL at end of file
 
     nvalues = 0
     nindex = 0
@@ -754,6 +761,17 @@ def read_source_parameters():
     vcat = 0.0
     while True:
         nvalues, value = read_line(par_file)
+        if _read_line_eof:
+            # The C original spins for ever here, because fgets leaves the
+            # buffer untouched at end of file and read_line keeps reporting
+            # the old count.  A .par without the "1" marker line means the
+            # file was cut short, so say so instead of hanging.
+            say()
+            say("***** Error - the .par file ends inside the axial "
+                "potential table")
+            say("              Expected the marker line that closes the "
+                "table.")
+            raise SourceError("unexpected end of par file")
         if l == 0:
             vcat = value[2]
         if nvalues == 2:
