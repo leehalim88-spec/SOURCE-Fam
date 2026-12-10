@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+run_tests.py -- regression tests for the OPTICS FEM Python port.
+
+Test set
+--------
+[1] manual_mlensp1   OPTICS/samples/manual_mlensp1/mlensp1.dat
+    Both the input and the expected B(z) table are printed in the OPTICS GUI
+    User Manual (Table 1(a) and Table 2(a), pages 30-31), so this is a genuine
+    numerical oracle for the C++ code -- 40 axial points, no Windows needed.
+
+[2] cal_cl1_ol2      OPTICS/samples/cal_cl1_ol2/CL1.dat and OL2.dat
+    The user's real column file.  Both are "Lens Circuit" (manual Table 6)
+    meshes solved with the axisymmetric vector potential A_phi.  No C++
+    reference output exists for them yet, so these are structural and
+    physical sanity checks (classification, boundary conditions, excitation).
+
+Usage
+    python3 OPTICS/python/run_tests.py            # everything
+    python3 OPTICS/python/run_tests.py -k mlens   # only matching groups
+    python3 OPTICS/python/run_tests.py --skip-column   # fast subset
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import optics_fem as of  # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(HERE))
+MANUAL = os.path.join(REPO, "OPTICS", "manual", "OPTICS_GUI_manual.txt")
+SAMPLE_MANUAL = os.path.join(REPO, "OPTICS", "samples", "manual_mlensp1", "mlensp1.dat")
+SAMPLE_COLUMN = os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2")
+
+failures: list[str] = []
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print("  PASS  %s" % name)
+    else:
+        print("  FAIL  %s   %s" % (name, detail))
+        failures.append(name)
+
+
+def read_axb(path):
+    """Parse an .axb into [(z_mm, value), ...] (data rows only)."""
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = re.match(r"\s*(-?\d+\.\d+)\s+(-?[\d.]+e[+-]\d+)\s*$", line)
+            if m:
+                rows.append((float(m.group(1)), float(m.group(2))))
+    return rows
+
+
+def manual_table2a():
+    """Extract Table 2(a) -- the published mlensp1.axb -- from the manual text."""
+    text = open(MANUAL, encoding="utf-8", errors="replace").read()
+    end = text.index("Table 2(a). Axial flux density distribution")
+    start = text[:end].rindex("Axial magnetic field distribution by FEM")
+    return [(float(a), float(b))
+            for a, b in re.findall(r"(-?\d+\.\d+)\s+(-?[\d.]+e[+-]\d+)",
+                                   text[start:end])]
+
+
+# --------------------------------------------------------------------------
+# [1] oracle case
+# --------------------------------------------------------------------------
+def test_manual_mlensp1(tmp):
+    print("\n[1] manual_mlensp1 -- oracle = manual Table 2(a)")
+
+    mesh = of.set_fem_mesh(SAMPLE_MANUAL)
+    check("classified as Lens Polepiece", mesh.inc == "Lens Polepiece", mesh.inc)
+    check("section count == 2", mesh.section == 2, str(mesh.section))
+    check("mesh is 21 x 40 (i1 x j1)", (mesh.i1, mesh.j1) == (21, 40),
+          "%dx%d" % (mesh.i1, mesh.j1))
+    check("asymmetric (NSYM = 0)", mesh.symmetry == 0, str(mesh.symmetry))
+    check("2 polepiece regions", mesh.n_pl == 2, str(mesh.n_pl))
+    nx, ny = len(mesh.ja), len(mesh.ia)
+    check("6 z-mesh lines / 5 r-mesh lines",
+          (nx, ny) == (7, 6), "%d/%d" % (nx, ny))
+
+    # mesh.za is only built once the field is computed, so use the node table
+    # directly here (i = i1 is the axis column).
+    z_axis = [mesh.z[(j - 1) * mesh.i1 + mesh.i1] * 1e3 for j in range(1, mesh.j1 + 1)]
+    check("axis z spans -35 .. 25 mm",
+          abs(z_axis[0] + 35.0) < 1e-9 and abs(z_axis[-1] - 25.0) < 1e-9,
+          "%.4f .. %.4f" % (z_axis[0], z_axis[-1]))
+
+    _, res, axb, pot = of.run_field_file(SAMPLE_MANUAL, outdir=tmp, verbose=False)
+
+    got = read_axb(axb)
+    ref = manual_table2a()
+
+    check("40 axial rows emitted", len(got) == 40, str(len(got)))
+    check("row count matches manual", len(got) == len(ref),
+          "%d vs %d" % (len(got), len(ref)))
+    check("z abscissae match manual",
+          all(abs(zr - zg) < 5e-7 for (zr, _), (zg, _) in zip(ref, got)), "")
+
+    worst, worst_z, nbad = -1.0, None, 0
+    for (zr, br), (zg, bg) in zip(ref, got):
+        rel = abs(br - bg) / (abs(br) if br else 1.0)
+        if rel > worst:
+            worst, worst_z = rel, zr
+        if rel > 1e-6:
+            nbad += 1
+
+    check("all 40 B(z) points match manual to 1e-6 relative", nbad == 0,
+          "%d rows differ" % nbad)
+    print("        worst relative difference: %.3e  (z = %s mm)" % (worst, worst_z))
+
+    check("lens excitation = 500.00 Ampturns",
+          abs(res["mlens_ex"] - 500.0) < 0.005, "%.4f" % res["mlens_ex"])
+    peak = max(abs(v) for _, v in got)
+    check("peak |B| ~ 5.22e-2 T", 5.0e-2 < peak < 5.4e-2, "%.4e" % peak)
+    check("ICCG converged below 1e-9", res["eps"] < 1e-9, "%.3e" % res["eps"])
+    check(".pot written (pot_output = 1)", os.path.exists(pot) and os.path.getsize(pot) > 0)
+
+
+# --------------------------------------------------------------------------
+# [2] user's real column
+# --------------------------------------------------------------------------
+def test_column_meshes(tmp):
+    print("\n[2] cal_cl1_ol2 -- user column (Lens Circuit, vector potential)")
+
+    cases = [
+        # name, i1, j1, polepiece regions, coil regions
+        ("OL2", 106, 124, 6, 1),
+        ("CL1", 162, 737, 10, 1),
+    ]
+    for name, ni, nj, n_pl, n_coil in cases:
+        path = os.path.join(SAMPLE_COLUMN, name + ".dat")
+        print("  -- %s.dat" % name)
+        mesh = of.set_fem_mesh(path)
+        check("%s classified as Lens Circuit" % name,
+              mesh.inc == "Lens Circuit", mesh.inc)
+        check("%s section count == 2" % name, mesh.section == 2, str(mesh.section))
+        check("%s %d polepiece rows" % (name, n_pl), mesh.n_pl == n_pl,
+              str(mesh.n_pl))
+        check("%s %d coil rows" % (name, n_coil), mesh.n_coil == n_coil,
+              str(mesh.n_coil))
+        check("%s mesh is %d x %d" % (name, ni, nj),
+              (mesh.i1, mesh.j1) == (ni, nj), "%dx%d" % (mesh.i1, mesh.j1))
+        check("%s asymmetric (NSYM = 0)" % name, mesh.symmetry == 0,
+              str(mesh.symmetry))
+        check("%s relative permeability = 1000" % name,
+              all(abs(c.par - 1000.0) < 1e-9 for c in mesh.lens_pl[1:]), "")
+
+        _, res, axb, pot = of.run_field_file(path, outdir=tmp, verbose=False)
+        got = read_axb(axb)
+        vals = [v for _, v in got]
+
+        check("%s emits j1 = %d axial rows" % (name, nj), len(got) == nj,
+              str(len(got)))
+        check("%s all B values finite" % name,
+              all(math.isfinite(v) for v in vals), "non-finite value found")
+        check("%s B = 0 on both z boundaries" % name,
+              got[0][1] == 0.0 and got[-1][1] == 0.0,
+              "%.3e / %.3e" % (got[0][1], got[-1][1]))
+        check("%s interior field non-zero" % name,
+              max(abs(v) for v in vals) > 0.0, "all zero")
+        check("%s ICCG converged" % name, res["eps"] < 1e-9,
+              "%.3e" % res["eps"])
+
+        print("        Ampturns = %.2f   peak |B| = %.4e T   ICCG cycles = %d"
+              % (res["mlens_ex"], max(abs(v) for v in vals), res["niter"]))
+
+
+# --------------------------------------------------------------------------
+# [3] low-level helpers
+# --------------------------------------------------------------------------
+def test_helpers(_tmp):
+    print("\n[3] low-level helpers (AberIO.cpp counterparts)")
+
+    check("tabs split like spaces",
+          of.set_substrings("a\t\tb  c") == ["a", "b", "c"],
+          str(of.set_substrings("a\t\tb  c")))
+    check("leading spaces ignored",
+          of.set_substrings("   1   2") == ["1", "2"],
+          str(of.set_substrings("   1   2")))
+    check("Check_Valid_Data accepts 1.0e-3", of.check_valid_data("1.0e-3"))
+    check("Check_Valid_Data accepts 1.0E-3", of.check_valid_data("1.0E-3"))
+    check("Check_Valid_Data accepts -250.", of.check_valid_data("-250."))
+    check("Check_Valid_Data accepts 1000", of.check_valid_data("1000"))
+    check("Check_Valid_Data rejects empty", not of.check_valid_data(""))
+    check("Check_Valid_Data rejects 1,5", not of.check_valid_data("1,5"))
+    check("Check_Valid_Data rejects V2", not of.check_valid_data("V2"))
+    check("Check_Valid_Data rejects 1.2.3", not of.check_valid_data("1.2.3"))
+
+
+# --------------------------------------------------------------------------
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-k", "--only", default=None,
+                    help="only run groups whose key contains this substring")
+    ap.add_argument("--skip-column", action="store_true",
+                    help="skip the slow CL1/OL2 cases")
+    args = ap.parse_args(argv)
+
+    print("backend: numba=%s" % getattr(of, "HAVE_NUMBA", False))
+
+    groups = [
+        ("mlensp1", test_manual_mlensp1),
+        ("column", test_column_meshes),
+        ("helpers", test_helpers),
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for key, fn in groups:
+            if args.only and args.only not in key:
+                continue
+            if args.skip_column and key == "column":
+                print("\n[2] cal_cl1_ol2 -- skipped (--skip-column)")
+                continue
+            fn(tmp)
+
+    print()
+    if failures:
+        print("RESULT: %d check(s) FAILED" % len(failures))
+        for f in failures:
+            print("  - %s" % f)
+        return 1
+    print("RESULT: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
