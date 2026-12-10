@@ -55,6 +55,13 @@ APP_TITLE = "MEBS OPTICS (GUI v2) - Python"
 RAD = 180.0 / 3.141592653589793
 
 
+def _crepr(v):
+    """Format a real-or-complex sample value."""
+    if isinstance(v, complex):
+        return "%.6e %+.6e" % (v.real, v.imag)
+    return "%.6e" % v
+
+
 # ---------------------------------------------------------------------------
 # worker threads (keeps the UI responsive during long FEM solves)
 # ---------------------------------------------------------------------------
@@ -114,8 +121,8 @@ class Plot(FigureCanvasQTAgg):
         self.ax.grid(True, alpha=0.3)
         self.draw()
 
-    def plot(self, x, y, **kw):
-        self.ax.plot(x, y, **kw)
+    def plot(self, *args, **kw):
+        self.ax.plot(*args, **kw)
         self.draw()
 
 
@@ -414,11 +421,9 @@ class MainWindow(QMainWindow):
                 pass
 
         # complex rays at the image plane
-        rows.append(("Wa (image)  Re/Im", "%.6e %+.6e" %
-                     (tr.image.wai.real, tr.image.wai.imag)))
-        rows.append(("Wb (image)  Re/Im", "%.6e %+.6e" %
-                     (tr.image.wbi.real, tr.image.wbi.imag)))
-        rows.append(("dWa/dz (image)", "%.6e" % tr.image.wa1i))
+        rows.append(("Wa (image)  Re/Im", _crepr(tr.image.wai)))
+        rows.append(("Wb (image)  Re/Im", _crepr(tr.image.wbi)))
+        rows.append(("dWa/dz (image)", _crepr(tr.image.wa1i)))
         rows.append(("Focus status", getattr(tr.ai, "FocusStatus", "")))
 
         self.res_table.setRowCount(len(rows))
