@@ -276,6 +276,43 @@ def test_aberrations(_tmp):
 
 
 
+def test_res_writer(_tmp):
+    """optics_res 재현 정확도 -- 원본 Optics.exe .res 와 비교. [6]"""
+    print("\n[6] res report -- optics_res vs expected/cal_cl1_ol2_rtf.res")
+    import optics_res
+    import optics_trace
+
+    tr = optics_trace.trace(SAMPLE_RTF)
+    mine = optics_res.format_res(tr)
+    a = mine.split("\r\n")
+    with open(EXPECTED_RES, "rb") as fp:
+        b = fp.read().decode("latin-1").split("\r\n")
+
+    check("줄 수 일치 (%d줄)" % len(b), len(a) == len(b),
+          "mine=%d ref=%d" % (len(a), len(b)))
+
+    # 개별 렌즈 블록(원본 소스 미포함 구간)만 제외하고 전 구간 비교
+    lo, hi = 107, 182                      # 0-based
+    bad = [i for i in range(min(len(a), len(b)))
+           if a[i] != b[i] and not (lo <= i <= hi)]
+    check("개별 렌즈 블록 외 구간 완전 일치 (%d줄)" % (len(b) - (hi - lo + 1)),
+          not bad, "불일치 %d줄: %s" % (len(bad), bad[:5]))
+
+    # 핵심 수치가 리포트에 그대로 찍혔는지
+    joined = mine
+    for label, token in [
+            ("Cs (구면수차 계수)", "4.49884e-01"),
+            ("Cc (색수차 계수)", "-4.03681e-02"),
+            ("D  (빔 스폿)", "0.015113"),
+            ("BLUR", "0.00437"),
+            ("Zi", "6.2900"),
+            ("V", "10000.0000")]:
+        check("%-18s %s" % (label, token), token in joined, "")
+
+    # CRLF / latin-1 확인
+    check("CRLF 줄바꿈", "\r\n" in mine and "\n\n" not in mine.replace("\r\n", ""), "")
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", "--only", default=None,
@@ -292,6 +329,7 @@ def main(argv):
         ("helpers", test_helpers),
         ("res", test_res_parity),
         ("aberr", test_aberrations),
+        ("resrep", test_res_writer),
     ]
 
     with tempfile.TemporaryDirectory() as tmp:

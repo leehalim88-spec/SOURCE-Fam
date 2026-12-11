@@ -52,36 +52,48 @@ def _ray_at(tr, zp, arr):
     return tr.set_ray_values_at_a_given_plane(zp, arr)
 
 
-def _abcd(tr, za, zb):
-    """Transfer matrix of the section za -> zb, built from the traced rays.
-
-    ``ra`` starts on the axis with unit slope and ``rb`` starts at unit height
-    with zero slope, so the two rays are literally the columns of the matrix::
-
-        M = [[ra(zb), rb(zb)], [ra'(zb), rb'(zb)]]
-    """
+def _mat(tr, z):
+    """2x2 matrix whose columns are the traced paraxial rays at ``z``."""
     r = tr.rays
-    a = _ray_at(tr, zb, r.ra)
-    b = _ray_at(tr, zb, r.rb)
-    c = _ray_at(tr, zb, r.ra1)
-    d = _ray_at(tr, zb, r.rb1)
-    return a, b, c, d
+    return (_ray_at(tr, z, r.ra), _ray_at(tr, z, r.rb),
+            _ray_at(tr, z, r.ra1), _ray_at(tr, z, r.rb1))
+
+
+def _abcd(tr, za, zb):
+    """Transfer matrix of the section za -> zb.
+
+    ``ra`` starts on the axis with unit slope and ``rb`` at unit height with
+    zero slope, so ``M(z)`` has those two rays as its columns.  The section
+    matrix is therefore ``M(zb) * inv(M(za))`` - using ``M(zb)`` alone would
+    describe the whole object-to-zb path instead of just this section.
+    """
+    a1, b1, c1, d1 = _mat(tr, za)
+    a2, b2, c2, d2 = _mat(tr, zb)
+    det = a1 * d1 - b1 * c1
+    if det == 0.0:
+        return a2, b2, c2, d2
+    #  inverse of [[a1, b1], [c1, d1]]
+    ia, ib = d1 / det, -b1 / det
+    ic, id_ = -c1 / det, a1 / det
+    return (a2 * ia + b2 * ic, a2 * ib + b2 * id_,
+            c2 * ia + d2 * ic, c2 * ib + d2 * id_)
 
 
 def _cardinal(tr, za, zb):
-    """Cardinal points of the section, both sides, in millimetres (mm units)."""
+    """Cardinal points of the section, both sides, in metres.
+
+    ``f = -1/c`` and ``ZF = za + d/c`` (object side) / ``ZF = zb - a/c``
+    (image side); the principal plane sits one focal length from its focal
+    plane, on the opposite side from the focal point.
+    """
     a, b, c, d = _abcd(tr, za, zb)
     out = {}
     if c != 0.0:
-        #  object side: rays entering the section come from the left
-        f1 = -1.0 / c
-        zf1 = za + d / c
-        out["obj"] = {"f": f1, "zf": zf1, "zp": zf1 + f1}
-    #  image side: parallel ray on the axis, imaged to the right
-    if c != 0.0:
-        f2 = 1.0 / c
-        zf2 = zb - a / c
-        out["img"] = {"f": f2, "zf": zf2, "zp": zf2 - f2}
+        f = -1.0 / c
+        zf_o = za + d / c
+        zf_i = zb - a / c
+        out["obj"] = {"f": f, "zf": zf_o, "zp": zf_o + f}
+        out["img"] = {"f": f, "zf": zf_i, "zp": zf_i - f}
     return out
 
 
@@ -109,8 +121,9 @@ def individual_lens_block(tr):
 
     per_lens = []
     for i, z in lens_z:
-        card = _cardinal(tr, (bounds[0]) * 1e-3, z * 1e-3)
-        per_lens.append({"index": i, "card": card})
+        #  the original reports each lens over its own focusing section
+        n = min(max(i - 1, 0), len(sections) - 1)
+        per_lens.append({"index": i, "card": sections[n]["card"]})
     return {"sections": sections, "lenses": per_lens}
 
 
@@ -160,6 +173,36 @@ def _card_block(w, card):
 # ---------------------------------------------------------------------------
 # the report itself
 # ---------------------------------------------------------------------------
+def _beam_blur(aber):
+    """``abacn``/``abbcn``/``abac4``/``abbc4``/``abac``/``abbc`` of AberIO.cpp:2179."""
+    ab, on, o4 = aber.abov, aber.abon, aber.abo4
+    abbcn = math.sqrt(ab[1] * ab[1] + on[2] * on[2] + on[3] * on[3]
+                      + on[4] * on[4] + on[6] * on[6])
+    abacn = math.sqrt(ab[1] * ab[1] + on[2] * on[2] + on[6] * on[6]
+                      + on[7] * on[7])
+    abbc4 = math.sqrt(o4[2] * o4[2] + o4[3] * o4[3] + o4[4] * o4[4]
+                      + o4[6] * o4[6])
+    abac4 = math.sqrt(o4[2] * o4[2] + o4[6] * o4[6] + o4[7] * o4[7])
+    return abbcn, abbc4, math.hypot(abbcn, abbc4), abacn, abac4, math.hypot(abacn, abac4)
+
+
+def _coef_line(w, head, kt, v1, v2, f1, f2, f3):
+    """One line of ``Write_Out_a_3rd_Order_AB_Coef`` - AberIO.cpp:2930.
+
+    ``Set_Sub_Headings_of_3rd_Order_AB_Coefs`` emits a leading newline when
+    ``kt`` is non-zero, then the heading right-aligned in 25 columns.
+    """
+    w("\n" if kt else "")
+    w("%25s" % head)
+    w(" %16.5e%16.5e      %c  %c  %cc \n" % (v1, v2, f1, f2, f3))
+
+
+def _coef_line_aa_ac(w, v1, v2):
+    """``Write_Out_a_3rd_Order_AB_Coef(A, A, Ac, 1)`` - spherical."""
+    w("\n")
+    w("%25s" % " SPHERICAL ABERRATION    ")
+    w(" %16.5e%16.5e      A  A  Ac \n" % (v1, v2))
+
 def format_res(tr, aber=None):
     """Render the full ``.res`` report as a CRLF string."""
     if aber is None:
@@ -396,10 +439,9 @@ def format_res(tr, aber=None):
         _card_block(W, sec["card"])
 
     if blocks["lenses"]:
-        W("\n\n")
-    for n, blk in enumerate(blocks["lenses"]):
-        if n:
-            W("\n")
+        W("\n")
+    for blk in blocks["lenses"]:
+        #  card block already ends with a blank line, so no extra separator
         W("Magnetic Lens      No.  %d\n\n\n" % blk["index"])
         _card_block(W, blk["card"])
 
@@ -427,28 +469,32 @@ def format_res(tr, aber=None):
     t = 1 if col.ndet else 0
     bcol = 1 if (f.fb + f.fb_o) != 0.0 else 0
 
+    # ------------------------------------------------------------------
+    # Write_Out_Primary_AB_At_Corner_Of_Image_Plane()   AberIO.cpp:2179
+    #  The sequence below is the C++ emission order verbatim, including the
+    #  bare "\n" that each of Write_Out_3rd_Order_FC/_AS/_DIS leaves behind
+    #  before its hybrid block (hybrids are all empty for this column).
+    # ------------------------------------------------------------------
     W("\n\n" + EQ + "\n\n\n")
     W("%65s\n\n\n\n" % "ABERRATIONS AT CORNERS OF DEFLECTION FIELD   (in microns)")
     W("%54s\n\n\n" % "   NORMAL         4-FOLD")
 
-    #  AberIO.cpp : Write_Out_3rd_Order_SP_And_CO / _FC / _AS / _DIS /
-    #  Write_Out_1st_Order_Chro_AB.  The blank-line skeleton below is
-    #  reproduced byte-for-byte for a purely magnetic column
-    #  (m = s = t = b = 0), which is the case the reference .res covers.
     W(" SPHERICAL ABERRATION ................................... %12.5f\n"
       % (1e6 * aber.abov[1]))
     W(" \n\n COMA ................................................... %12.5f\n\n"
       % (1e6 * aber.abov[2]))
     W(" \n\n FIELD CURVATURE......................................... %12.5f\n\n"
       % (1e6 * aber.abov[3]))
+    W("\n")
     W(" \n\n ASTIGMATISM............................................. %12.5f\n\n"
       % (1e6 * aber.abov[4]))
+    W("\n")
     W(" \n\n DISTORTION.............................................. %12.5f\n\n"
       % (1e6 * aber.abov[5]))
     W("\n\n")
     W(" \n\n CHROMATIC AB............................................ %12.5f\n\n"
       % (1e6 * aber.abov[6]))
-    W("%12s%5s%15.5f           -  \n" % ("", "AXIAL", 1e6 * aber.cabn[1]))
+    W("%24s%15.5f           -  \n" % ("AXIAL       ", 1e6 * aber.cabn[1]))
     W("\n")
     for flag, label, k in ((m, "MAIN FIELD  ", 2), (s_, "SUB  FIELD  ", 3),
                            (t, "TERT FIELD  ", 4)):
@@ -457,17 +503,20 @@ def format_res(tr, aber=None):
     if bcol:
         W("%24s%15.5f           -  \n" % ("SHAPED BEAM ", 1e6 * aber.cabn[5]))
 
+    #  beam blurs - AberIO.cpp:2179 (abbcn / abbc4 / abbc, abacn / abac4 / abac)
+    abbcn, abbc4, abbc, abacn, abac4, abac = _beam_blur(aber)
     W("\n\n" + DASH + "\n\n")
     W(" BEAM BLUR BEFORE DC:   %15.5f%15.5f%15.5f\n\n"
-      % (1e6 * aber.abov[1], 0.0, 0.0))
+      % (1e6 * abbcn, 1e6 * abbc4, 1e6 * abbc))
     W(" BEAM BLUR AFTER  DC:   %15.5f%15.5f%15.5f\n"
-      % (1e6 * aber.abov[1], 0.0, 0.0))
-    W("\n")
+      % (1e6 * abacn, 1e6 * abac4, 1e6 * abac))
+    #  AberIO.cpp:2179 closes Write_Out_Primary_AB_At_Corner_ with "\n\n"
+    W("\n\n")
 
     # =================================================================
-    # BEAM SPOT DIAMETER ON AXIS
+    # BEAM SPOT DIAMETER ON AXIS   (heading taken from the reference .res)
     # =================================================================
-    W("\n" + EQ + "\n\n\n")
+    W(EQ + "\n\n")
     W("%54s\n\n" % "BEAM SPOT DIAMETER ON AXIS (MICRONS)")
     W(" GAUSSIAN IMAGE SIZE Dg (M*So)                           =%13.6f\n"
       % s["Dg"])
@@ -484,22 +533,90 @@ def format_res(tr, aber=None):
 
     # =================================================================
     # Write_Out_3rd_Order_AB_Coefs()   AberIO.cpp:2463
+    #  Print_Out_Heading_of_3rd_Order_AB_Coefs()     2500
+    #  Print_Out_3rd_Order_Sp_and_Co_Coefs()         2519
+    #  Print_Out_3rd_Order_FC/_AS/_Dis_Coefs()       2566 / ... / ...
+    #  Print_Out_1st_Order_Chro_AB_Coefs()           2888
+    #  Write_Out_a_3rd_Order_AB_Coef()               2930
+    #  Write_Out_a_1st_Order_Chro_AB_Coef()          3002
     # =================================================================
-    W(EQ + "\n\n\n%57s\n\n\n\n" % "ABERRATION COEFFICIENTS   (in S.I. units)")
+    W(EQ + "\n\n\n%57s\n\n\n\n"
+      % "ABERRATION COEFFICIENTS   (in S.I. units)")
     W("%73s\n" % "ISOTROPIC      ANISOTROPIC     FUNCTIONAL")
     W("%73s\n\n" % "   PART            PART        DEPENDENCE")
-    W(DASH + "\n\n")
-    W("%-31s%.5e     %.5e      A  A  Ac \n"
-      % (" SPHERICAL ABERRATION", aber.wabn[1][1][1].real,
-         aber.wabn[1][1][1].imag))
+    W(DASH + "\n")
+
+    # spherical: Write_Out_a_3rd_Order_AB_Coef(A, A, Ac, 1)
+    _coef_line_aa_ac(W, aber.wabn[1][1][1].real, aber.wabn[1][1][1].imag)
     W("\n" + DASH + "\n\n\n")
-    for head in ("COMA", "FIELD CURVATURE", "ASTIGMATISM", "DISTORTION"):
-        W(" ***** %s *****\n\n\n" % head)
-        W(DASH + "\n\n\n")
+    W(" ***** COMA *****\n\n")
+
+    for head in ("FIELD CURVATURE", "ASTIGMATISM", "DISTORTION"):
+        W("\n" + DASH + "\n\n\n")
+        W(" ***** %s *****\n\n" % head)
+
+    W("\n" + DASH + "\n\n\n")
     W(" ***** CHROMATIC AB *****\n\n\n")
-    W("%-30s%.5e     %.5e      A  DV/V\n"
-      % (" AXIAL", aber.wabc[1].real, aber.wabc[1].imag))
-    W("\n\n" + EQ)
+    #  Write_Out_a_1st_Order_Chro_AB_Coef(A): " AXIAL                   "
+    #  is a fixed 25-column literal, so no %-padding is applied here.
+    W((" AXIAL" + " " * 19) + " %16.5e%16.5e      A  DV/V\n"
+      % (aber.wabc[1].real, aber.wabc[1].imag))
+    W("\n\n")
+    W(EQ)
 
     text = "".join(out)
     return text.replace("\r\n", "\n").replace("\n", "\r\n")
+
+def write_res(tr, path, aber=None):
+    """Write the report with CRLF line endings, like the Windows original."""
+    text = format_res(tr, aber)
+    with open(path, "wb") as fp:
+        fp.write(text.encode("latin-1", "replace"))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# comparison helper
+# ---------------------------------------------------------------------------
+def diff_against(mine, reference):
+    """Line-by-line diff between two ``.res`` texts."""
+    a = mine.replace("\r\n", "\n").split("\n")
+    with open(reference, "rb") as fp:
+        b = fp.read().decode("latin-1").replace("\r\n", "\n").split("\n")
+    rows = []
+    for i in range(max(len(a), len(b))):
+        la = a[i] if i < len(a) else "<eof>"
+        lb = b[i] if i < len(b) else "<eof>"
+        rows.append((i, la == lb, la, lb))
+    return rows
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        print(__doc__)
+        return 2
+    dat = argv[0]
+    out = argv[1] if len(argv) > 1 else os.path.splitext(dat)[0] + ".res"
+    ref = None
+    if "--ref" in argv:
+        ref = argv[argv.index("--ref") + 1]
+
+    import optics_trace
+    tr = optics_trace.trace(dat)
+    write_res(tr, out)
+    print("wrote %s (%d bytes)" % (out, os.path.getsize(out)))
+
+    if ref:
+        with open(out, "rb") as fp:
+            rows = diff_against(fp.read().decode("latin-1"), ref)
+        bad = [r for r in rows if not r[1]]
+        print("lines %d, differing %d" % (len(rows), len(bad)))
+        for i, _, la, lb in bad[:20]:
+            print("%3d mine|%s" % (i, la))
+            print("    ref |%s" % lb)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -56,10 +56,11 @@ try:
     import optics_trace
     import optics_aberr
     import optics_layout
+    import optics_res
 except Exception:                                   # pragma: no cover
     ENGINE_IMPORT_ERROR = traceback.format_exc()
     optics_fem = optics_com = optics_trace = None
-    optics_aberr = optics_layout = None
+    optics_aberr = optics_layout = optics_res = None
 
 APP_TITLE = "MEBS OPTICS (GUI v2) - Python"
 RAD = 180.0 / 3.141592653589793
@@ -387,6 +388,11 @@ class MainWindow(QMainWindow):
         m.addAction(act)
         act = QAction("Open Field Mesh...", self)
         act.triggered.connect(self.open_mesh)
+        m.addAction(act)
+        m.addSeparator()
+        act = QAction("Save Report (.res)...", self)
+        act.setShortcut("Ctrl+S")
+        act.triggered.connect(self.save_res)
         m.addAction(act)
         m.addSeparator()
         act = QAction("Quit", self)
@@ -724,6 +730,33 @@ class MainWindow(QMainWindow):
         self.p_w.plot([r.wb[j].real for j in range(1, nj + 1)],
                       [r.wb[j].imag for j in range(1, nj + 1)], "r-", label="Wb")
         self.p_w.legend()
+
+    def save_res(self):
+        """Write the .res report exactly as Optics.exe would (optics_res.py)."""
+        tr = self.tracer
+        if tr is None:
+            QMessageBox.information(self, "Save Report",
+                                    "Run the column calculation first.")
+            return
+        if optics_res is None:
+            QMessageBox.critical(self, "Save Report",
+                                 "optics_res.py is missing next to "
+                                 "optics_gui.py.")
+            return
+        dat = self.col_row.path()
+        default = os.path.splitext(dat)[0] + ".res" if dat else "output.res"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save report", default,
+            "OPTICS report (*.res);;All (*)")
+        if not path:
+            return
+        try:
+            optics_res.write_res(tr, path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Report", str(exc))
+            return
+        self.say("Report written: %s (%d bytes)"
+                 % (os.path.basename(path), os.path.getsize(path)))
 
     def show_aber(self):
         """UpTo3rdOrderClick (AberMain.cpp:1440) - ported in optics_aberr.py."""
