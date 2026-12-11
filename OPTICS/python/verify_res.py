@@ -40,8 +40,32 @@ sys.path.insert(0, HERE)
 import optics_trace as ot  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(HERE))
-SAMPLE = os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2_rtf", "Cal(CL1,OL2).DAT")
-EXPECTED = os.path.join(REPO, "OPTICS", "expected", "cal_cl1_ol2_rtf.res")
+
+
+def _find_data(dirs, name):
+    """First existing path among ``dirs``, else None.
+
+    Two layouts have to work:
+      * inside the repository  -> OPTICS/samples/... + OPTICS/expected/...
+      * the handed-out ZIP     -> sample/ + expected/ next to the .py files
+    """
+    for d in dirs:
+        cand = os.path.join(d, name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+SAMPLE = _find_data([
+    os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2_rtf"),
+    os.path.join(HERE, "sample"),
+    os.path.join(HERE, "samples", "cal_cl1_ol2_rtf"),
+], "Cal(CL1,OL2).DAT")
+
+EXPECTED = _find_data([
+    os.path.join(REPO, "OPTICS", "expected"),
+    os.path.join(HERE, "expected"),
+], "cal_cl1_ol2_rtf.res")
 
 RAD = 180.0 / 3.141592653589793
 
