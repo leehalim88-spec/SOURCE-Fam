@@ -240,6 +240,42 @@ def test_res_parity(_tmp):
 
 
 # --------------------------------------------------------------------------
+
+def test_aberrations(_tmp):
+    """optics_aberr against the golden .res (UpTo3rdOrderClick)."""
+    print("\n[5] aberrations -- 3rd-order + chromatic + beam spot")
+    import optics_aberr
+    import optics_trace
+
+    tr = optics_trace.trace(SAMPLE_RTF)
+    ab = optics_aberr.analyse(tr)
+    s = ab.summary()
+
+    golden = [
+        ("Cs",            0.449884e+00, s["Cs"],            5e-6),
+        ("Cc",           -0.0403681e+00, s["Cc"],           5e-6),
+        ("Dg  (mm)",      0.013623,     s["Dg"],            5e-7),
+        ("Ds  (um)",      0.001444,     s["Ds"],            5e-7),
+        ("Dc  (um)",      0.002063,     s["Dc"],            5e-7),
+        ("Dd  (um)",      0.006038,     s["Dd"],            5e-7),
+        ("D   (mm)",      0.015113,     s["D"],             5e-7),
+        ("SPHERICAL um",  0.00144,      s["spherical_um"],  5e-6),
+        ("COMA      um",  0.0,          s["coma_um"],       5e-6),
+        ("FIELD CURV um", 0.0,          s["field_curv_um"], 5e-6),
+        ("ASTIG     um",  0.0,          s["astig_um"],      5e-6),
+        ("DISTORT   um",  0.0,          s["distortion_um"], 5e-6),
+        ("CHROMATIC um",  0.00413,      s["chromatic_um"],  5e-6),
+        ("BLUR before",   0.00437,      s["blur_before_n"], 5e-6),
+        ("BLUR after",    0.00437,      s["blur_after_n"],  5e-6),
+    ]
+    for label, want, got, tol in golden:
+        check("%-13s %12.6f (res %12.6f)" % (label, got, want),
+              abs(got - want) <= tol, "%r" % (got,))
+
+    check("pure magnetic column -> ray set A only", ab.present[1], "A")
+
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", "--only", default=None,
@@ -255,6 +291,7 @@ def main(argv):
         ("column", test_column_meshes),
         ("helpers", test_helpers),
         ("res", test_res_parity),
+        ("aberr", test_aberrations),
     ]
 
     with tempfile.TemporaryDirectory() as tmp:

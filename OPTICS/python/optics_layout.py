@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""Column cross-section ("Column Configuration") - 1:1 port of AberGRA.cpp.
+
+The original Windows program draws the whole column into the *Column
+Configuration* pane.  The drawing routines live in ``AberGRA.cpp`` /
+``potCOM.cpp``::
+
+    Plot_Column_Configuration()             AberGRA.cpp:2193
+    Set_Max_Column_Radius()                 AberGRA.cpp:2480
+    Get_Rmax()                              AberGRA.cpp:2528
+    Set_Column_Scale()                      AberGRA.cpp:2471
+    Draw_Inter_Image_And_Aperture_Plane()   AberGRA.cpp:620
+    Write_Column_Text()                     AberGRA.cpp:2674
+    Plot_Each_Optical_Element()             AberGRA.cpp:2283
+    Set_Column_Graph()                      AberGRA.cpp:2566
+    Plot_Component_Graph()                  potCOM.cpp:269
+    Plot_Component()                        AberGRA.cpp:1990
+    Plot_Grid_Line()                        AberGRA.cpp:2008
+
+For every magnetic lens the program re-reads the FEM mesh ``<root>.dat`` and
+draws each component (polepiece = black, coil = red) as four *grid polylines*,
+i.e. it walks the real curved mesh nodes instead of using a rectangle.  The
+shape is then mirrored about the optical axis and, when the mesh declares
+``symmetry != 0``, also mirrored in z.  ``r_scale = z_scale`` is forced, so the
+picture is geometrically true.
+
+Geometry is kept in plain Python (no Qt) so it can be inspected head-less; the
+Qt widget :class:`ColumnDiagram` only renders it.
+
+Command line::
+
+    python optics_layout.py "Cal(CL1,OL2).DAT" column.png [width] [height]
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+__all__ = [
+    "Plane", "ElementShape", "ColumnModel",
+    "build_model", "draw_column", "render_png",
+    "ColumnDiagram", "DEFAULT_PALETTE",
+]
+
+
+# ---------------------------------------------------------------------------
+# palette (original: polepiece black, coil red, aperture blue)
+# ---------------------------------------------------------------------------
+DEFAULT_PALETTE = {
+    "bg":        "#ffffff",
+    "frame":     "#000000",
+    "axis":      "#7a7a7a",
+    "polepiece": "#101010",
+    "coil":      "#d00000",
+    "aperture":  "#0000d0",
+    "image":     "#404040",
+    "text":      "#000000",
+    "dim":       "#8a5a00",
+    "tick":      "#606060",
+    "grid":      "#c8c8c8",
+}
+
+# mesh component list -> colour key   (potCOM.cpp Plot_Component_Graph)
+_COMPONENTS = (
+    ("lens_pl",   "polepiece"),   # Lens Polepiece / Lens Circuit
+    ("lens_coil", "coil"),        # Lens Coil     / Lens Circuit
+    ("lens_el",   "polepiece"),   # Lens Electrode
+    ("lens_diel", "coil"),        # dielectric
+)
+
+
+# ---------------------------------------------------------------------------
+# model containers
+# ---------------------------------------------------------------------------
+class Plane:
+    """A plane drawn across the column axis."""
+
+    __slots__ = ("kind", "z", "label", "value")
+
+    def __init__(self, kind, z, label=None, value=None):
+        self.kind = kind          # object | aperture | image | final
+        self.z = z                # mm
+        self.label = label or kind.upper()
+        self.value = value        # extra text (e.g. aperture diameter)
+
+    def __repr__(self):
+        return "<Plane %s z=%.3f>" % (self.kind, self.z)
+
+
+class ElementShape:
+    """One drawn mesh component (polepiece / coil) of one lens.
+
+    ``polys`` holds the four grid polylines in mm.  Mirroring about the axis is
+    done by the renderer, exactly like the original (it negates ``node.r`` and
+    re-draws the component).
+    """
+
+    __slots__ = ("kind", "lens", "name", "colour", "polys",
+                 "z0", "z1", "r0", "r1")
+
+    def __init__(self, kind, lens, name, colour):
+        self.kind = kind          # polepiece | coil
+        self.lens = lens          # 1-based lens index
+        self.name = name          # element file name, e.g. "CL1.AXB"
+        self.colour = colour
+        self.polys = []
+        self.z0 = +1.0e30
+        self.z1 = -1.0e30
+        self.r0 = 0.0
+        self.r1 = 0.0
+
+    def add_poly(self, pts):
+        if len(pts) < 2:
+            return
+        self.polys.append(pts)
+        for z, r in pts:
+            self.z0 = min(self.z0, z)
+            self.z1 = max(self.z1, z)
+            self.r0 = min(self.r0, r)
+            self.r1 = max(self.r1, r)
+
+    def bbox(self):
+        return self.z0, self.z1, self.r0, self.r1
+
+    def __repr__(self):
+        return "<%s lens%d z %.2f..%.2f r %.2f..%.2f>" % (
+            self.kind, self.lens, self.z0, self.z1, self.r0, self.r1)
+
+
+class _Lens:
+    """One optical element of the column (mag lens / ele lens / deflector)."""
+
+    __slots__ = ("index", "file", "zc", "scale", "rmax", "z_start", "z_end",
+                 "b_peak", "shapes", "mesh_found", "mesh_path")
+
+    def __init__(self, index, fname, zc, scale):
+        self.index = index
+        self.file = fname
+        self.zc = zc              # mm, global (zlb)
+        self.scale = scale        # scalb
+        self.rmax = 0.0
+        self.z_start = None
+        self.z_end = None
+        self.b_peak = 0.0
+        self.shapes = []
+        self.mesh_found = False
+        self.mesh_path = None
+
+    @property
+    def stem(self):
+        return os.path.splitext(os.path.basename(self.file))[0]
+
+    @property
+    def length(self):
+        if self.z_start is None:
+            return 0.0
+        return self.z_end - self.z_start
+
+
+class ColumnModel:
+    """Everything the drawing needs, in millimetres."""
+
+    def __init__(self):
+        self.title = ""
+        self.z_obj = 0.0
+        self.z_img = 0.0
+        self.planes = []          # list[Plane], sorted by z
+        self.lenses = []          # list[_Lens]
+        self.r_max = 0.0          # Set_Max_Column_Radius()
+        self.notes = []           # human readable warnings
+
+    # -- derived -----------------------------------------------------------
+    @property
+    def span(self):
+        return self.z_img - self.z_obj
+
+    def plane(self, kind):
+        for p in self.planes:
+            if p.kind == kind:
+                return p
+        return None
+
+    def all_shapes(self):
+        for L in self.lenses:
+            for s in L.shapes:
+                yield L, s
+
+    def summary_lines(self):
+        """One block of text per lens (used by the legend)."""
+        out = []
+        for L in self.lenses:
+            if L.z_start is None:
+                out.append("ML%d  %s   (mesh not found)" % (L.index, L.stem))
+                out.append("")
+                continue
+            out.append("ML%d  %s" % (L.index, L.stem))
+            out.append("   zc      %+9.2f mm" % L.zc)
+            out.append("   z       %+9.2f .. %+9.2f mm"
+                       % (L.z_start, L.z_end))
+            out.append("   length  %9.2f mm" % (L.z_end - L.z_start))
+            out.append("   r max   %9.2f mm" % L.rmax)
+            if L.b_peak:
+                out.append("   |B|max  %9.4f T" % L.b_peak)
+            out.append("")
+        return out
+
+
+# ---------------------------------------------------------------------------
+# mesh .dat lookup  (Plot_Each_Optical_Element: "<root>.AXB" -> "<root>.dat")
+# ---------------------------------------------------------------------------
+def _find_mesh(field_name, search_dirs):
+    stem = os.path.splitext(os.path.basename(field_name))[0].lower()
+    want = stem + ".dat"
+    for d in search_dirs:
+        for cand in (stem + ".dat", stem.upper() + ".dat"):
+            path = os.path.join(d, cand) if d else cand
+            if os.path.isfile(path):
+                return path
+    for d in search_dirs:                       # Windows case-insensitive
+        try:
+            entries = os.listdir(d or ".")
+        except OSError:
+            continue
+        for e in entries:
+            if e.lower() == want:
+                return os.path.join(d, e) if d else e
+    return None
+
+
+# ---------------------------------------------------------------------------
+# geometry extraction (Set_Column_Graph + Plot_Component)
+# ---------------------------------------------------------------------------
+def _elem_polylines(mesh, e, zc_m, scale):
+    """Four grid polylines of one component, in mm.
+
+    Mirrors ``Plot_Component`` (AberGRA.cpp:1990)::
+
+        Plot_Grid_Line(z, r, node1, node2, 1, FS)     // along +i
+        Plot_Grid_Line(z, r, node3, node4, 1, FS)
+        Plot_Grid_Line(z, r, node1, node3, i1, FS)    // along +j
+        Plot_Grid_Line(z, r, node2, node4, i1, FS)
+    """
+    i1 = int(mesh.i1)
+    z = mesh.z
+    r = mesh.r
+
+    def pt(j, i):
+        n = (j - 1) * i1 + i
+        return ((float(z[n]) * scale + zc_m) * 1.0e3,
+                float(r[n]) * scale * 1.0e3)
+
+    ja, jb, ia, ib = int(e.ja), int(e.jb), int(e.ia), int(e.ib)
+    if min(ja, jb, ia, ib) < 1:
+        return []
+
+    out = []
+    out.append([pt(ja, i) for i in range(ia, ib + 1)])
+    out.append([pt(jb, i) for i in range(ia, ib + 1)])
+    out.append([pt(j, ia) for j in range(ja, jb + 1)])
+    out.append([pt(j, ib) for j in range(ja, jb + 1)])
+    return out
+
+
+def _mesh_shapes(mesh, lens_index, fname, zc_m, scale, sink):
+    """Append every component of one mesh to ``sink``; return (zmin,zmax,rmax)."""
+    zmin = zmax = None
+    rmax = 0.0
+
+    for attr, kind in _COMPONENTS:
+        comps = getattr(mesh, attr, None)
+        if not comps:
+            continue
+        for e in comps:
+            polys = _elem_polylines(mesh, e, zc_m, scale)
+            if not polys:
+                continue
+            sh = ElementShape(kind, lens_index, fname,
+                              DEFAULT_PALETTE[kind])
+            for pts in polys:
+                sh.add_poly(pts)
+            sink.append(sh)
+            zmin = sh.z0 if zmin is None else min(zmin, sh.z0)
+            zmax = sh.z1 if zmax is None else max(zmax, sh.z1)
+            rmax = max(rmax, abs(sh.r0), abs(sh.r1))
+
+    # Get_Rmax() reads the outermost mesh line, i.e. the largest r on the grid
+    try:
+        nmax = int(mesh.i1) * int(mesh.j1)
+        for n in range(1, nmax + 1):
+            rmax = max(rmax, abs(float(mesh.r[n])) * scale * 1.0e3)
+    except Exception:
+        pass
+
+    return zmin, zmax, rmax
+
+
+def build_model(tracer, dat_path=None, search_dirs=None):
+    """Build a :class:`ColumnModel` from a finished :mod:`optics_trace` trace."""
+    import optics_fem
+
+    f = tracer.f
+    model = ColumnModel()
+    model.title = (getattr(f, "title", "") or "").strip()
+    model.z_obj = f.zoa * 1.0e3
+    model.z_img = f.zia * 1.0e3
+
+    # ---- planes ---------------------------------------------------------
+    model.planes.append(Plane("object", f.zoa * 1e3, "OBJ"))
+    if getattr(f, "nap", 1) and getattr(f, "ap_dia", 0.0) > 0.0:
+        model.planes.append(
+            Plane("aperture", f.zap * 1e3, "AP",
+                  "D %.1f um" % (f.ap_dia * 1e6)))
+    try:
+        for j in range(1, int(getattr(f, "mcr", 1))):
+            model.planes.append(Plane("image", f.zcr[j] * 1e3, "IM%d" % j))
+    except Exception:
+        pass
+    model.planes.append(Plane("final", f.zia * 1e3, "IMG"))
+    model.planes.sort(key=lambda p: p.z)
+
+    # ---- where to look for the meshes -----------------------------------
+    dirs = []
+    for d in (search_dirs or []):
+        if d and d not in dirs:
+            dirs.append(d)
+    ai = getattr(tracer, "ai", None)
+    if ai is not None:
+        d = getattr(ai, "dir", "")
+        if d and d not in dirs:
+            dirs.append(d)
+    if dat_path:
+        d = os.path.dirname(os.path.abspath(dat_path))
+        if d not in dirs:
+            dirs.append(d)
+    # the field files may sit beside the .DAT while the meshes live one level
+    # up (that is how the distributed sample is laid out)
+    for d in list(dirs):
+        up = os.path.dirname(d)
+        if up and up != d and up not in dirs:
+            dirs.append(up)
+    dirs.append("")
+
+    # ---- magnetic lenses -------------------------------------------------
+    mlens = getattr(ai, "mlens", []) if ai is not None else []
+    for i in range(1, len(mlens)):
+        L = mlens[i]
+        lens = _Lens(i, getattr(L, "FileName", "ML%d" % i),
+                     L.zlb * 1.0e3, L.scalb or 1.0)
+
+        # axial B(z) extent + peak, for the legend only
+        try:
+            z0, b0 = L.set_b_to_position()
+            zs = [z0[k] * 1.0e3 for k in range(1, L.nb + 1)]
+            if zs:
+                lens.z_start, lens.z_end = min(zs), max(zs)
+            lens.b_peak = max((abs(b0[k]) for k in range(1, L.nb + 1)),
+                              default=0.0)
+        except Exception:
+            pass
+
+        mesh_path = _find_mesh(lens.file, dirs)
+        lens.mesh_path = mesh_path
+        if mesh_path is None:
+            model.notes.append("%s: %s.dat not found" % (lens.stem, lens.stem))
+        else:
+            try:
+                mesh = optics_fem.set_fem_mesh(mesh_path)
+            except Exception as exc:                 # pragma: no cover
+                mesh = None
+                model.notes.append("%s: %s" % (lens.stem, exc))
+            if mesh is not None:
+                lens.mesh_found = True
+                zmin, zmax, rmax = _mesh_shapes(
+                    mesh, i, lens.file, L.zlb, lens.scale, lens.shapes)
+                if zmin is not None:
+                    lens.z_start, lens.z_end = zmin, zmax
+                lens.rmax = rmax
+        model.lenses.append(lens)
+
+    # ---- schematic box for a lens whose mesh is missing ------------------
+    for lens in model.lenses:
+        if lens.shapes:
+            continue
+        z0 = lens.z_start if lens.z_start is not None else lens.zc - 40.0
+        z1 = lens.z_end if lens.z_end is not None else lens.zc + 40.0
+        r_out = max(20.0, 0.25 * abs(z1 - z0) + 10.0)
+        r_in = 0.4 * r_out
+        sh = ElementShape("polepiece", lens.index, lens.file,
+                          DEFAULT_PALETTE["polepiece"])
+        for pts in ([(z0, r_out), (z1, r_out)],
+                    [(z0, r_in), (z1, r_in)],
+                    [(z0, r_in), (z0, r_out)],
+                    [(z1, r_in), (z1, r_out)]):
+            sh.add_poly(pts)
+        lens.shapes.append(sh)
+        lens.rmax = max(lens.rmax, r_out)
+
+    # ---- Set_Max_Column_Radius() ----------------------------------------
+    rmax = 0.0
+    for lens in model.lenses:
+        rmax = max(rmax, lens.rmax)
+    if rmax == 0.0:
+        rmax = 0.5 * model.span                    # AberGRA.cpp:2547
+    model.r_max = rmax
+    return model
+
+
+# ---------------------------------------------------------------------------
+# rendering (shared by the widget and the PNG writer)
+# ---------------------------------------------------------------------------
+def _fmt(v, nd=2):
+    return ("%." + str(nd) + "f") % v
+
+
+def _nice_step(span, target=8):
+    if span <= 0:
+        return 1.0
+    raw = span / float(max(1, target))
+    mag = 10.0 ** math.floor(math.log10(raw))
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if raw <= mult * mag:
+            return mult * mag
+    return 10.0 * mag
+
+
+def draw_column(painter, rect, model, palette=None, show_dims=True,
+                show_legend=True, title="Column Configuration"):
+    """Paint ``model`` into ``rect`` (a QRectF) with ``painter`` (a QPainter)."""
+    from PyQt6.QtCore import QPointF, QRectF, Qt
+    from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPen
+
+    pal = dict(DEFAULT_PALETTE)
+    if palette:
+        pal.update(palette)
+
+    painter.save()
+    painter.setRenderHint(painter.RenderHint.Antialiasing, True)
+
+    # ---- canvas + fonts -------------------------------------------------
+    base = QFont("DejaVu Sans Mono")
+    base.setStyleHint(QFont.StyleHint.TypeWriter)
+    fs = max(7.0, min(13.0, rect.height() / 46.0))
+    base.setPixelSize(int(round(fs)))
+    small = QFont(base)
+    small.setPixelSize(max(6, int(round(fs * 0.86))))
+    painter.setFont(base)
+    fm = QFontMetricsF(base)
+    fms = QFontMetricsF(small)
+    ch_h = fm.height()
+
+    painter.fillRect(rect, QColor(pal["bg"]))
+
+    # ---- margins --------------------------------------------------------
+    mL = 74.0
+    mR = 268.0 if show_legend else 24.0
+    mT = 34.0
+    nlanes = (len([L for L in model.lenses if L.z_start is not None])
+              if show_dims else 0)
+    mB = 30.0 + 18.0 * (nlanes + 1)
+
+    box = QRectF(rect.left() + mL, rect.top() + mT,
+                 max(40.0, rect.width() - mL - mR),
+                 max(40.0, rect.height() - mT - mB))
+
+    span = model.span if model.span else 1.0
+    r_max_vis = model.r_max if model.r_max > 0 else 0.5 * span
+
+    # Set_Column_Scale() + "use same scale for r and z direction":
+    #     z_scale = r_scale = w / (zia - zoa)
+    # The visible half height is therefore fixed by 2*r_max, so shrink the
+    # plot box (never the data) until the equal-scale rule holds.
+    need_h = 2.0 * r_max_vis * (box.width() / span)
+    if need_h <= box.height():
+        box.moveTop(box.center().y() - need_h * 0.5)
+        box.setHeight(need_h)
+    else:
+        w2 = span * (box.height() / (2.0 * r_max_vis))
+        box.moveLeft(box.center().x() - w2 * 0.5)
+        box.setWidth(max(40.0, w2))
+
+    z_scale = box.width() / span
+
+    def px(z):
+        return box.left() + (z - model.z_obj) * z_scale
+
+    def py(r):
+        return box.center().y() - r * z_scale
+
+    # ---- plot frame + grid ---------------------------------------------
+    painter.setPen(QPen(QColor(pal["frame"]), 1.0))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRect(box)
+
+    step = _nice_step(span, 8)
+    painter.setPen(QPen(QColor(pal["grid"]), 0.9,
+                        Qt.PenStyle.DotLine))
+    zt = math.ceil(model.z_obj / step) * step
+    while zt <= model.z_img + 1e-9:
+        painter.drawLine(QPointF(px(zt), box.top()),
+                         QPointF(px(zt), box.bottom()))
+        zt += step
+
+    # optical axis
+    painter.setPen(QPen(QColor(pal["axis"]), 1.0))
+    painter.drawLine(QPointF(box.left(), py(0.0)),
+                     QPointF(box.right(), py(0.0)))
+
+    # ---- axis cross-section of the lenses (B(z) trace) ------------------
+    # a light grey silhouette of each lens bore makes the "system" readable
+    painter.setPen(QPen(QColor(pal["polepiece"]), 2.0))
+    for L, s in model.all_shapes():
+        colour = QColor(pal["coil"] if s.kind == "coil" else pal["polepiece"])
+        painter.setPen(QPen(colour, 2.0))
+        for pts in s.polys:
+            for sign in (1.0, -1.0):
+                poly = [QPointF(px(z), py(r * sign)) for z, r in pts]
+                painter.drawPolyline(poly)
+
+    # ---- planes ---------------------------------------------------------
+    for pl in model.planes:
+        x = px(pl.z)
+        if pl.kind == "aperture":
+            # Draw_Inter_Image_And_Aperture_Plane(): two short dashes, one at
+            # each end of the axis.
+            painter.setPen(QPen(QColor(pal["aperture"]), 1.3))
+            for y0, sgn in ((box.top(), 1.0), (box.bottom(), -1.0)):
+                painter.drawLine(QPointF(x, y0), QPointF(x, y0 + sgn * 14.0))
+            if pl.value:
+                faint = QColor(pal["aperture"])
+                faint.setAlpha(80)
+                painter.setPen(QPen(faint, 1.0, Qt.PenStyle.DotLine))
+                painter.drawLine(QPointF(x, box.top() + 14.0),
+                                 QPointF(x, box.bottom() - 14.0))
+        elif pl.kind in ("image", "final"):
+            painter.setPen(QPen(QColor(pal["image"]), 1.0,
+                                Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+        else:
+            painter.setPen(QPen(QColor(pal["frame"]), 1.2,
+                                Qt.PenStyle.DashDotLine))
+            painter.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+
+    # ---- lens labels (ML1 / ML2), like the screenshot --------------------
+    painter.setFont(small)
+    painter.setPen(QPen(QColor(pal["text"])))
+    for L in model.lenses:
+        if L.z_start is None:
+            continue
+        xc = px(0.5 * (L.z_start + L.z_end))
+        rt = min(L.rmax, r_max_vis)
+        yt = py(rt) - 6.0
+        if yt < box.top() + fms.height():
+            yt = box.top() + fms.height()
+        tag = "ML%d" % L.index
+        painter.drawText(QPointF(xc - fms.horizontalAdvance(tag) / 2.0, yt), tag)
+
+    # ---- r axis labels (Write_Column_Text) ------------------------------
+    painter.setFont(small)
+    painter.setPen(QPen(QColor(pal["text"])))
+    painter.drawText(QPointF(box.left() - fms.horizontalAdvance(_fmt(r_max_vis)) - 6.0,
+                             py(r_max_vis * 0.92)), _fmt(r_max_vis))
+    painter.drawText(QPointF(box.left() - fms.horizontalAdvance(_fmt(-r_max_vis)) - 6.0,
+                             py(-r_max_vis * 0.92) + fms.height()), _fmt(-r_max_vis))
+    painter.drawText(QPointF(box.left() - fms.horizontalAdvance("r(mm)") - 6.0,
+                             py(0.0) - 4.0), "r(mm)")
+
+    # ---- z axis labels (Write_Column_Text) ------------------------------
+    yl = box.bottom() + fms.height()
+    painter.setPen(QPen(QColor(pal["text"])))
+    painter.drawText(QPointF(px(model.z_obj) - fms.horizontalAdvance(_fmt(model.z_obj)) / 2.0,
+                             yl), _fmt(model.z_obj))
+    painter.drawText(QPointF(px(model.z_img) - fms.horizontalAdvance(_fmt(model.z_img)) / 2.0,
+                             yl), _fmt(model.z_img))
+    painter.drawText(QPointF(box.center().x() - fms.horizontalAdvance("z(mm)") / 2.0,
+                             yl), "z(mm)")
+    # intermediate ticks
+    painter.setPen(QPen(QColor(pal["tick"]), 0.9))
+    zt = math.ceil(model.z_obj / step) * step
+    while zt <= model.z_img + 1e-9:
+        x = px(zt)
+        painter.drawLine(QPointF(x, box.bottom()), QPointF(x, box.bottom() + 3.0))
+        painter.drawLine(QPointF(x, box.top() - 3.0), QPointF(x, box.top()))
+        zt += step
+
+    # ---- dimension lanes (길이) ------------------------------------------
+    if show_dims:
+        painter.setFont(small)
+        lane = 0
+        arrow = 3.0
+
+        def dim_line(x0, x1, y, text, colour):
+            painter.setPen(QPen(QColor(colour), 0.9))
+            painter.drawLine(QPointF(x0, y), QPointF(x1, y))
+            for xx, sgn in ((x0, 1.0), (x1, -1.0)):
+                painter.drawLine(QPointF(xx, y - arrow),
+                                 QPointF(xx, y + arrow))
+                painter.drawLine(QPointF(xx, y),
+                                 QPointF(xx + sgn * 5.0, y - 2.4))
+                painter.drawLine(QPointF(xx, y),
+                                 QPointF(xx + sgn * 5.0, y + 2.4))
+            tw = fms.horizontalAdvance(text)
+            painter.fillRect(QRectF(0.5 * (x0 + x1) - tw / 2.0 - 2.0,
+                                    y - fms.height() + 1.0, tw + 4.0,
+                                    fms.height()),
+                             QBrush(QColor(pal["bg"])))
+            painter.drawText(QPointF(0.5 * (x0 + x1) - tw / 2.0,
+                                     y - 3.0), text)
+
+        y0 = box.bottom() + 17.0 + fms.height()
+        # per-lens length
+        for L in model.lenses:
+            if L.z_start is None:
+                continue
+            lane += 1
+            y = y0 + (lane - 1) * 17.0
+            dim_line(px(L.z_start), px(L.z_end), y,
+                     "%s  L = %s mm" % ("ML%d" % L.index,
+                                        _fmt(L.z_end - L.z_start)),
+                     pal["dim"])
+        # overall system length
+        lane += 1
+        y = y0 + (lane - 1) * 17.0
+        dim_line(px(model.z_obj), px(model.z_img), y,
+                 "OBJ -> IMG  %s mm" % _fmt(span), pal["dim"])
+
+    # ---- plane labels ---------------------------------------------------
+    painter.setFont(small)
+    painter.setPen(QPen(QColor(pal["text"])))
+    prev_right = -1e9
+    for pl in model.planes:
+        x = px(pl.z)
+        txt = pl.label
+        if pl.value:
+            txt += " " + pl.value
+        w = fms.horizontalAdvance(txt)
+        xt = x - w / 2.0
+        xt = max(box.left() + 1.0, min(xt, box.right() - w - 1.0))
+        yt = box.top() - 6.0
+        painter.fillRect(QRectF(xt - 1.5, yt - fms.height() + 1.5,
+                                w + 3.0, fms.height()),
+                         QBrush(QColor(pal["bg"])))
+        painter.drawText(QPointF(xt, yt), txt)
+
+    # ---- legend ---------------------------------------------------------
+    if show_legend:
+        x0 = rect.right() - mR + 16.0
+        avail = rect.right() - x0 - 4.0
+        y = rect.top() + ch_h * 0.95
+
+        def put(text, font=None, colour=None, dy=1.25):
+            nonlocal y
+            painter.setFont(font or small)
+            painter.setPen(QPen(QColor(colour or pal["text"])))
+            t = text
+            while t and fms.horizontalAdvance(t) > avail:
+                t = t[:-1]
+            painter.drawText(QPointF(x0, y), t)
+            y += fms.height() * dy
+
+        painter.setFont(base)
+        painter.setPen(QPen(QColor(pal["text"])))
+        painter.drawText(QPointF(x0, y), "SYSTEM")
+        y += ch_h * 1.35
+
+        put("object z  %+9.2f mm" % model.z_obj)
+        put("image  z  %+9.2f mm" % model.z_img)
+        put("length L  %9.2f mm" % span)
+        ap = model.plane("aperture")
+        if ap is not None:
+            put("aperture  %+9.2f mm" % ap.z)
+            if ap.value:
+                put("          %s" % ap.value)
+        y += fms.height() * 0.45
+
+        for line in model.summary_lines():
+            if y > rect.bottom() - fms.height() * 1.3:
+                break
+            put(line, dy=1.2)
+
+        if model.notes:
+            y += fms.height() * 0.3
+            for n in model.notes[:3]:
+                if y > rect.bottom() - fms.height():
+                    break
+                put(n, colour=pal["dim"], dy=1.15)
+
+    # ---- caption --------------------------------------------------------
+    painter.setFont(base)
+    painter.setPen(QPen(QColor(pal["text"])))
+    cap = title
+    if model.title:
+        cap += "   -   " + model.title
+    painter.drawText(QPointF(rect.left() + 10.0,
+                             rect.top() + ch_h * 0.95), cap)
+
+    painter.restore()
+
+
+# ---------------------------------------------------------------------------
+# PNG writer (head-less: QT_QPA_PLATFORM=offscreen)
+# ---------------------------------------------------------------------------
+def render_png(model, path, width=1700, height=820, palette=None,
+               show_dims=True, show_legend=True, title="Column Configuration"):
+    """Write ``model`` to ``path`` as a PNG and return ``path``."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QColor, QGuiApplication, QImage, QPainter
+
+    app = QGuiApplication.instance()
+    if app is None:
+        app = QGuiApplication([])
+
+    pal = dict(DEFAULT_PALETTE)
+    if palette:
+        pal.update(palette)
+
+    img = QImage(int(width), int(height), QImage.Format.Format_RGB32)
+    img.fill(QColor(pal["bg"]))
+    p = QPainter(img)
+    try:
+        draw_column(p, QRectF(0, 0, width, height), model, pal,
+                    show_dims=show_dims, show_legend=show_legend,
+                    title=title)
+    finally:
+        p.end()
+    if not img.save(path):
+        raise IOError("could not write %s" % path)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Qt widget
+# ---------------------------------------------------------------------------
+try:                                    # pragma: no cover - import guarded
+    from PyQt6.QtWidgets import QSizePolicy, QWidget
+    from PyQt6.QtCore import Qt
+
+    class ColumnDiagram(QWidget):
+        """Live "Column Configuration" panel."""
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setMinimumSize(520, 260)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                               QSizePolicy.Policy.Expanding)
+            self.model = None
+
+        def set_model(self, model):
+            self.model = model
+            self.update()
+
+        def paintEvent(self, ev):
+            from PyQt6.QtCore import QRectF
+            from PyQt6.QtGui import QPainter
+            p = QPainter(self)
+            try:
+                if self.model is None:
+                    p.fillRect(self.rect(), QColor(DEFAULT_PALETTE["bg"]))
+                    p.setPen(QColor(120, 132, 155))
+                    p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                               "run a column calculation to see the column")
+                    return
+                draw_column(p, QRectF(0, 0, self.width(), self.height()),
+                            self.model)
+            finally:
+                p.end()
+
+    from PyQt6.QtGui import QColor
+except Exception:                       # pragma: no cover
+    ColumnDiagram = None
+    QColor = None
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        print(__doc__)
+        return 2
+    dat = argv[0]
+    out = argv[1] if len(argv) > 1 else "column.png"
+    w = int(argv[2]) if len(argv) > 2 else 1700
+    h = int(argv[3]) if len(argv) > 3 else 820
+
+    import optics_trace
+    tr = optics_trace.trace(dat)
+    model = build_model(tr, dat)
+    render_png(model, out, w, h)
+
+    print("wrote %s (%dx%d)" % (out, w, h))
+    print("  object  z = %+8.2f mm" % model.z_obj)
+    print("  image   z = %+8.2f mm" % model.z_img)
+    print("  length    = %8.2f mm" % model.span)
+    print("  r max     = %8.2f mm" % model.r_max)
+    for L in model.lenses:
+        if L.z_start is None:
+            print("  ML%d %-10s (mesh not found)" % (L.index, L.stem))
+        else:
+            print("  ML%d %-10s z %+9.2f .. %+9.2f  (L = %7.2f mm, "
+                  "r max %6.2f mm, |B|max %7.4f T)"
+                  % (L.index, L.stem, L.z_start, L.z_end,
+                     L.z_end - L.z_start, L.rmax, L.b_peak))
+    for n in model.notes:
+        print("  note:", n)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

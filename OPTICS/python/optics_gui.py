@@ -51,12 +51,15 @@ from PyQt6.QtWidgets import (
 # exactly what is wrong instead of seeing the window flash and vanish.
 ENGINE_IMPORT_ERROR = None
 try:
-    import optics_fem
     import optics_com
+    import optics_fem
     import optics_trace
+    import optics_aberr
+    import optics_layout
 except Exception:                                   # pragma: no cover
     ENGINE_IMPORT_ERROR = traceback.format_exc()
     optics_fem = optics_com = optics_trace = None
+    optics_aberr = optics_layout = None
 
 APP_TITLE = "MEBS OPTICS (GUI v2) - Python"
 RAD = 180.0 / 3.141592653589793
@@ -479,6 +482,22 @@ class MainWindow(QMainWindow):
         self.res_table.horizontalHeader().setStretchLastSection(True)
         self.tabs.addTab(self.res_table, "First Order")
 
+        # column cross-section ("Column Configuration" in the original)
+        self.p_col = (optics_layout.ColumnDiagram()
+                      if optics_layout is not None else QLabel("layout module missing"))
+        self.tabs.addTab(self.p_col, "Column")
+
+        # 3rd-order aberrations (UpTo3rdOrderClick)
+        self.aber_table = QTableWidget(0, 2)
+        self.aber_table.setHorizontalHeaderLabels(["Aberration", "Value"])
+        self.aber_table.horizontalHeader().setStretchLastSection(True)
+        self.tabs.addTab(self.aber_table, "Aberrations")
+
+        self.ab_text = QPlainTextEdit()
+        self.ab_text.setReadOnly(True)
+        self.ab_text.setFont(QFont("Monospace", 8))
+        self.tabs.addTab(self.ab_text, "Aberration Text")
+
         # field plot
         self.p_b = Plot()
         self.p_b.clear("Axial field Bz(z)", "z (mm)", "B (T)")
@@ -618,6 +637,21 @@ class MainWindow(QMainWindow):
         self.fill_results(tr)
         self.plot_rays(tr)
         self.plot_wrays(tr)
+        self.plot_column(tr)
+
+    def plot_column(self, tr):
+        if optics_layout is None or self.p_col is None:
+            return
+        try:
+            model = optics_layout.build_model(tr, self.col_row.path())
+        except Exception as exc:
+            self.say("Column diagram: %s" % exc)
+            return
+        self.p_col.set_model(model)
+        for n in model.notes:
+            self.say("  %s" % n)
+        self.say("Column: L = %.2f mm, r max = %.2f mm, %d element(s)"
+                 % (model.span, model.r_max, len(model.lenses)))
 
     # -- results ------------------------------------------------------------
     def fill_results(self, tr):
@@ -692,13 +726,80 @@ class MainWindow(QMainWindow):
         self.p_w.legend()
 
     def show_aber(self):
-        QMessageBox.information(
-            self, "Aberrations",
-            "3rd-order geometric aberration coefficients are not yet\n"
-            "ported (Compute_3rd_Order_Geo_AB_Coefs / PlotIcs.cpp).\n\n"
-            "Everything needed for them (Wa, Wb, their z-derivatives and\n"
-            "the field integrals) is already computed and available on\n"
-            "the tracer object.")
+        """UpTo3rdOrderClick (AberMain.cpp:1440) - ported in optics_aberr.py."""
+        tr = self.tracer
+        if tr is None:
+            QMessageBox.information(self, "Aberrations",
+                                    "Run the column calculation first.")
+            return
+        if optics_aberr is None:
+            QMessageBox.critical(self, "Aberrations",
+                                 "optics_aberr.py is missing next to "
+                                 "optics_gui.py.")
+            return
+        try:
+            ab = optics_aberr.analyse(tr)
+        except Exception as exc:
+            QMessageBox.critical(self, "Aberrations", str(exc))
+            return
+
+        s = ab.summary()
+        al = " A" if ab.present[1] else " -"
+        bl = " B" if ab.present[2] else " -"
+        txt = (
+            "3rd-order aberrations at the image plane\n"
+            "%s\n"
+            "SPHERICAL         %12.5e   (Cs)\n"
+            "COMA              %12.5e\n"
+            "FIELD CURVATURE   %12.5e\n"
+            "ASTIGMATISM       %12.5e\n"
+            "DISTORTION        %12.5e\n"
+            "CHROMATIC (axial) %12.5e   (Cc)\n"
+            "%s\n"
+            "Cs = %+.6e     Cc = %+.6e\n"
+            "rays present:  wa%s  wb%s\n"
+            "%s\n"
+            "BEAM SPOT\n"
+            "  Dg (gaussian)   %10.6f mm\n"
+            "  Ds (spherical)  %10.6f um\n"
+            "  Dc (chromatic)  %10.6f um\n"
+            "  Dd (diffraction)%10.6f um\n"
+            "  D  (total)      %10.6f mm\n"
+            "%s\n"
+            "BLUR  before %.5f   after %.5f  um"
+            % ("-" * 52,
+               s["spherical_um"], s["coma_um"], s["field_curv_um"],
+               s["astig_um"], s["distortion_um"], s["chromatic_um"],
+               "-" * 52, s["Cs"], s["Cc"], al, bl, "-" * 52,
+               s["Dg"], s["Ds"], s["Dc"], s["Dd"], s["D"],
+               "-" * 52, s["blur_before_n"], s["blur_after_n"]))
+        QMessageBox.information(self, "Aberrations", txt)
+
+        self.ab_text.setPlainText(txt)
+        rows = [
+            ("SPHERICAL (um)", "%.5f" % s["spherical_um"]),
+            ("COMA (um)", "%.5f" % s["coma_um"]),
+            ("FIELD CURVATURE (um)", "%.5f" % s["field_curv_um"]),
+            ("ASTIGMATISM (um)", "%.5f" % s["astig_um"]),
+            ("DISTORTION (um)", "%.5f" % s["distortion_um"]),
+            ("CHROMATIC (um)", "%.5f" % s["chromatic_um"]),
+            ("Cs", "%+.6e" % s["Cs"]),
+            ("Cc", "%+.6e" % s["Cc"]),
+            ("Dg (mm)", "%.6f" % s["Dg"]),
+            ("Ds (um)", "%.6f" % s["Ds"]),
+            ("Dc (um)", "%.6f" % s["Dc"]),
+            ("Dd (um)", "%.6f" % s["Dd"]),
+            ("D (mm)", "%.6f" % s["D"]),
+            ("BLUR before", "%.5f" % s["blur_before_n"]),
+            ("BLUR after", "%.5f" % s["blur_after_n"]),
+        ]
+        self.aber_table.setRowCount(len(rows))
+        for r, (k, v) in enumerate(rows):
+            self.aber_table.setItem(r, 0, QTableWidgetItem(k))
+            self.aber_table.setItem(r, 1, QTableWidgetItem(v))
+        self.tabs.setCurrentWidget(self.aber_table)
+        self.say("Aberrations: Cs=%+.6e  Cc=%+.6e  D=%.6f mm"
+                 % (s["Cs"], s["Cc"], s["D"]))
 
 
 def _log_crash(text):
