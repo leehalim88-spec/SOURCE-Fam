@@ -849,6 +849,7 @@ if _QT_AVAILABLE:
         nodesDragged = pyqtSignal()     # light refresh (mid drag)
         dragStarted = pyqtSignal()
         dragCancelled = pyqtSignal()    # press+release with no movement
+        selectionChanged = pyqtSignal()  # the set of selected nodes changed
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -859,8 +860,10 @@ if _QT_AVAILABLE:
             self.drag_mode = "auto"
             self.show_labels = True
             self.show_nodes = True
+            self.only_selected = True   # 점이 많아도 선택한 점만 보이게
             self.equal_scale = True
-            self.sel = (0, 0)
+            self.sel = (0, 0)           # primary node (the one the spin boxes show)
+            self.selection = {(0, 0)}   # every selected node, incl. the primary
             self.zoom = 1.0
             self.center = None          # (z, r) at the widget centre
             self._drag = None           # see mousePressEvent
@@ -872,9 +875,93 @@ if _QT_AVAILABLE:
         def set_doc(self, doc):
             self.doc = doc
             self.sel = (0, 0)
+            self.selection = {(0, 0)}
             self.zoom = 1.0
             self.center = None
             self.update()
+
+        # -- selection -----------------------------------------------------
+        def selected(self):
+            """Selected nodes, primary first, clipped to the current mesh."""
+            d = self.doc
+            if d is None:
+                return []
+            out = []
+            if self.sel in self.selection:
+                out.append(self.sel)
+            for n in sorted(self.selection):
+                if n != self.sel and 0 <= n[0] < d.n_rows and 0 <= n[1] < d.n_cols:
+                    out.append(n)
+            return [n for n in out
+                    if 0 <= n[0] < d.n_rows and 0 <= n[1] < d.n_cols]
+
+        def select_node(self, i, j, mode="set"):
+            """Change the selection: ``set``, ``add``, ``toggle`` or ``remove``."""
+            d = self.doc
+            if d is None or not (0 <= i < d.n_rows and 0 <= j < d.n_cols):
+                return
+            node = (i, j)
+            if mode == "set":
+                self.selection = {node}
+            elif mode == "add":
+                self.selection.add(node)
+            elif mode == "toggle":
+                if node in self.selection:
+                    self.selection.discard(node)
+                    if not self.selection:
+                        self.selection = {node}
+                    elif self.sel == node:
+                        self.sel = sorted(self.selection)[0]
+                    self.update()
+                    self.selectionChanged.emit()
+                    return
+                self.selection.add(node)
+            elif mode == "remove":
+                self.selection.discard(node)
+                if not self.selection:
+                    self.selection = {node}
+            self.sel = node
+            self.update()
+            self.selectionChanged.emit()
+
+        def set_selection(self, nodes):
+            """Replace the whole selection (used by the spreadsheet)."""
+            d = self.doc
+            if d is None:
+                return
+            keep = {(i, j) for (i, j) in nodes
+                    if 0 <= i < d.n_rows and 0 <= j < d.n_cols}
+            self.selection = keep or {(0, 0)}
+            if self.sel not in self.selection:
+                self.sel = sorted(self.selection)[0]
+            self.update()
+            self.selectionChanged.emit()
+
+        def select_all(self):
+            d = self.doc
+            if d is None:
+                return
+            self.selection = {(i, j) for i in range(d.n_rows)
+                              for j in range(d.n_cols)}
+            self.update()
+            self.selectionChanged.emit()
+
+        def select_rows(self, i1, i2, j1, j2):
+            """Rectangle (inclusive) selection -- used by Shift+click."""
+            d = self.doc
+            if d is None:
+                return
+            i1, i2 = max(0, min(i1, i2)), min(d.n_rows - 1, max(i1, i2))
+            j1, j2 = max(0, min(j1, j2)), min(d.n_cols - 1, max(j1, j2))
+            self.selection = {(i, j) for i in range(i1, i2 + 1)
+                              for j in range(j1, j2 + 1)}
+            self.update()
+            self.selectionChanged.emit()
+
+        def clear_selection(self):
+            self.selection = {self.sel}
+            self.update()
+            self.selectionChanged.emit()
 
         def fit(self):
             self.zoom = 1.0
@@ -995,6 +1082,10 @@ if _QT_AVAILABLE:
                 self.update()
                 return
 
+            mods = QApplication.keyboardModifiers()
+            ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
             d = self.doc
             # Snapshot the untouched geometry: every mouse-move recomputes the
             # target from this snapshot, so a long drag never accumulates
@@ -1005,16 +1096,32 @@ if _QT_AVAILABLE:
                       for i in range(d.n_rows)]
             if hit[0] == "node":
                 i, j = hit[1], hit[2]
-                self.sel = (i, j)
+                # Ctrl adds/toggles one node, Shift extends the rectangle of
+                # nodes between the primary selection and the clicked one.
+                if ctrl:
+                    self.select_node(i, j, "toggle")
+                elif shift:
+                    pi, pj = self.sel
+                    self.select_rows(pi, i, pj, j)
+                    self.sel = (i, j)
+                    self.update()
+                else:
+                    self.select_node(i, j, "set")
                 self.nodeSelected.emit(i, j)
             elif hit[0] == "col":
                 j = hit[1]
                 self.sel = (self.sel[0], j)
+                if not ctrl and not shift:
+                    self.selection = {(i, j) for i in range(d.n_rows)}
                 self.nodeSelected.emit(self.sel[0], j)
+                self.selectionChanged.emit()
             else:
                 i = hit[1]
                 self.sel = (i, self.sel[1])
+                if not ctrl and not shift:
+                    self.selection = {(i, jj) for jj in range(d.n_cols)}
                 self.nodeSelected.emit(i, self.sel[1])
+                self.selectionChanged.emit()
 
             mode = self.drag_mode
             if mode == "line":
@@ -1023,6 +1130,9 @@ if _QT_AVAILABLE:
                 kind = "node"
             else:                                  # "auto"
                 kind = "node" if hit[0] == "node" else hit[0]
+
+            # a node drag of a multi-node selection moves the whole group
+            group = sorted(self.selection) if kind == "node" else []
 
             self._drag = {
                 "kind": kind,
@@ -1033,6 +1143,7 @@ if _QT_AVAILABLE:
                 "base_z": base_z,
                 "base_r": base_r,
                 "moved": False,
+                "group": group,
                 "z0": base_z[self.sel[0]][self.sel[1]],
                 "r0": base_r[self.sel[0]][self.sel[1]],
             }
@@ -1057,7 +1168,10 @@ if _QT_AVAILABLE:
                         dr = 0.0
                     else:
                         dz = 0.0
-                d.set_node(i, j, g["z0"] + dz, g["r0"] + dr)
+                group = g.get("group") or [(i, j)]
+                for (ii, jj) in group:
+                    d.set_node(ii, jj, g["base_z"][ii][jj] + dz,
+                               g["base_r"][ii][jj] + dr)
                 g["moved"] = bool(dz or dr)
                 return
 
@@ -1160,13 +1274,23 @@ if _QT_AVAILABLE:
                 dr = step
             elif k == Qt.Key.Key_Down:
                 dr = -step
+            elif k == Qt.Key.Key_A and (mods & Qt.KeyboardModifier.ControlModifier):
+                self.select_all()
+                self.nodesChanged.emit()
+                return
+            elif k == Qt.Key.Key_Escape:
+                self.clear_selection()
+                self.nodesChanged.emit()
+                return
             else:
                 super().keyPressEvent(ev)
                 return
             self.dragStarted.emit()
-            if self.drag_mode == "node":
-                z, r = self.doc.node(i, j)
-                self.doc.set_node(i, j, z + dz, r + dr)
+            sel = self.selected() or [(i, j)]
+            if self.drag_mode == "node" or len(sel) > 1:
+                for (ii, jj) in sel:
+                    z, r = self.doc.node(ii, jj)
+                    self.doc.set_node(ii, jj, z + dz, r + dr)
             else:
                 if dz:
                     self._set_zline(j, 0.0, dz)
@@ -1260,22 +1384,34 @@ if _QT_AVAILABLE:
             # nodes
             hover_node = (self._hover[1], self._hover[2]) \
                 if (self._hover and self._hover[0] == "node") else None
+            sel_set = {n for n in self.selection
+                       if 0 <= n[0] < d.n_rows and 0 <= n[1] < d.n_cols}
+
+            def _dot(i, j, radius, color):
+                pt = self.to_px(d.z(i, j), d.r(i, j))
+                p.setBrush(QBrush(QColor(color)))
+                p.setPen(QPen(QColor(color), 1.0))
+                p.drawEllipse(pt, radius, radius)
+
             if self.show_nodes:
-                for i in range(d.n_rows):
-                    for j in range(d.n_cols):
-                        pt = self.to_px(d.z(i, j), d.r(i, j))
-                        if (i, j) == self.sel:
-                            p.setBrush(QBrush(QColor(PAL["sel"])))
-                            p.setPen(QPen(QColor(PAL["sel"]), 1.0))
-                            p.drawEllipse(pt, 5.0, 5.0)
-                        elif (i, j) == hover_node:
-                            p.setBrush(QBrush(QColor(PAL["sel"])))
-                            p.setPen(QPen(QColor(PAL["sel"]), 1.0))
-                            p.drawEllipse(pt, 5.0, 5.0)
-                        else:
-                            p.setBrush(QBrush(QColor(PAL["node"])))
-                            p.setPen(QPen(QColor(PAL["node"]), 1.0))
-                            p.drawEllipse(pt, 3.2, 3.2)
+                if self.only_selected:
+                    # 점이 수백 개면 화면이 점으로 덮입니다. 선택한 점만 찍고
+                    # 나머지는 숨기되, 집을 수 있도록 커서 밑의 점은 보여 줍니다.
+                    for (i, j) in sorted(sel_set):
+                        _dot(i, j, 5.0 if (i, j) == self.sel else 4.2,
+                             PAL["sel"])
+                    if hover_node and hover_node not in sel_set:
+                        _dot(hover_node[0], hover_node[1], 4.6, PAL["node"])
+                else:
+                    for i in range(d.n_rows):
+                        for j in range(d.n_cols):
+                            if (i, j) in sel_set:
+                                _dot(i, j, 5.0 if (i, j) == self.sel else 4.2,
+                                     PAL["sel"])
+                            elif (i, j) == hover_node:
+                                _dot(i, j, 4.6, PAL["sel"])
+                            else:
+                                _dot(i, j, 3.2, PAL["node"])
 
             # axis labels
             p.setFont(small)
@@ -1393,6 +1529,7 @@ if _QT_AVAILABLE:
             self.canvas.nodesDragged.connect(self.on_canvas_dragged)
             self.canvas.dragStarted.connect(self.on_drag_started)
             self.canvas.dragCancelled.connect(self.on_drag_cancelled)
+            self.canvas.selectionChanged.connect(self.on_selection_changed)
 
             right = QTabWidget(self)
             right.addTab(self._build_grid_tab(), "값 표")
@@ -1451,6 +1588,14 @@ if _QT_AVAILABLE:
             self.act_equal.setCheckable(True)
             self.act_equal.setChecked(True)
             self.act_equal.toggled.connect(self.toggle_equal)
+            self.act_only_sel = QAction("선택한 점만", self)
+            self.act_only_sel.setCheckable(True)
+            self.act_only_sel.setChecked(True)
+            self.act_only_sel.setToolTip(
+                "켜면 선택한 점만 점으로 표시합니다 (나머지는 숨김).\n"
+                "점이 수백 개일 때 화면이 점으로 덮이는 것을 막아 줍니다.\n"
+                "끄면 예전처럼 모든 점을 표시합니다.")
+            self.act_only_sel.toggled.connect(self.toggle_only_selected)
 
             for act in (self.act_open, self.act_new, self.act_save,
                         self.act_save_as):
@@ -1472,7 +1617,8 @@ if _QT_AVAILABLE:
             tb.addSeparator()
             tb.addAction(self.act_fit)
             tb.addSeparator()
-            for act in (self.act_labels, self.act_nodes, self.act_equal):
+            for act in (self.act_labels, self.act_nodes, self.act_equal,
+                        self.act_only_sel):
                 tb.addAction(act)
 
             m = self.menuBar().addMenu("파일")
@@ -1497,7 +1643,7 @@ if _QT_AVAILABLE:
 
             m = self.menuBar().addMenu("보기")
             for act in (self.act_fit, self.act_labels, self.act_nodes,
-                        self.act_equal):
+                        self.act_equal, self.act_only_sel):
                 m.addAction(act)
 
         # -- drag & drop a .dat onto the window -----------------------------
@@ -1646,6 +1792,72 @@ if _QT_AVAILABLE:
             note.setWordWrap(True)
             v2.addWidget(note)
             lay.addWidget(gb2)
+
+            gb_batch = QGroupBox("선택한 점 일괄 이동", w)
+            v4 = QVBoxLayout(gb_batch)
+            self.lb_selinfo = QLabel("선택: 1개", gb_batch)
+            v4.addWidget(self.lb_selinfo)
+
+            rowb1 = QHBoxLayout()
+            rowb1.addWidget(QLabel("Δz", gb_batch))
+            self.sp_dz = QDoubleSpinBox(gb_batch)
+            self.sp_dz.setDecimals(3)
+            self.sp_dz.setRange(-1.0e4, 1.0e4)
+            self.sp_dz.setSingleStep(1.0)
+            self.sp_dz.setSuffix(" mm")
+            self.sp_dz.setValue(0.0)
+            rowb1.addWidget(self.sp_dz)
+            rowb1.addWidget(QLabel("Δr", gb_batch))
+            self.sp_dr = QDoubleSpinBox(gb_batch)
+            self.sp_dr.setDecimals(3)
+            self.sp_dr.setRange(-1.0e4, 1.0e4)
+            self.sp_dr.setSingleStep(1.0)
+            self.sp_dr.setSuffix(" mm")
+            self.sp_dr.setValue(0.0)
+            rowb1.addWidget(self.sp_dr)
+            v4.addLayout(rowb1)
+
+            rowb2 = QHBoxLayout()
+            self.btn_dz_p1 = QPushButton("z +1", gb_batch)
+            self.btn_dz_m1 = QPushButton("z -1", gb_batch)
+            self.btn_dr_p1 = QPushButton("r +1", gb_batch)
+            self.btn_dr_m1 = QPushButton("r -1", gb_batch)
+            self.btn_dz_p1.clicked.connect(lambda: self.nudge_selection(1.0, 0.0))
+            self.btn_dz_m1.clicked.connect(lambda: self.nudge_selection(-1.0, 0.0))
+            self.btn_dr_p1.clicked.connect(lambda: self.nudge_selection(0.0, 1.0))
+            self.btn_dr_m1.clicked.connect(lambda: self.nudge_selection(0.0, -1.0))
+            for b in (self.btn_dz_p1, self.btn_dz_m1,
+                      self.btn_dr_p1, self.btn_dr_m1):
+                rowb2.addWidget(b)
+            v4.addLayout(rowb2)
+
+            rowb3 = QHBoxLayout()
+            self.btn_batch_apply = QPushButton("Δz / Δr 만큼 이동", gb_batch)
+            self.btn_batch_apply.clicked.connect(
+                lambda: self.nudge_selection(self.sp_dz.value(),
+                                             self.sp_dr.value()))
+            rowb3.addWidget(self.btn_batch_apply)
+            v4.addLayout(rowb3)
+
+            rowb4 = QHBoxLayout()
+            self.btn_sel_all = QPushButton("전체 선택", gb_batch)
+            self.btn_sel_all.clicked.connect(self.select_all_nodes)
+            self.btn_sel_none = QPushButton("선택 해제", gb_batch)
+            self.btn_sel_none.clicked.connect(self.select_no_nodes)
+            self.btn_sel_rect = QPushButton("사각형 선택", gb_batch)
+            self.btn_sel_rect.clicked.connect(self.select_rect_hint)
+            for b in (self.btn_sel_all, self.btn_sel_none, self.btn_sel_rect):
+                rowb4.addWidget(b)
+            v4.addLayout(rowb4)
+
+            note_b = QLabel(
+                "캔버스에서 점을 Ctrl+클릭으로 추가/해제, Shift+클릭으로 사각형 "
+                "범위 선택, Ctrl+A 전체 선택, Esc 해제입니다.\n"
+                "표에서도 여러 칸을 끌어 선택하면 그 점들이 함께 선택됩니다.",
+                gb_batch)
+            note_b.setWordWrap(True)
+            v4.addWidget(note_b)
+            lay.addWidget(gb_batch)
 
             gb3 = QGroupBox("물리 검사", w)
             v3 = QVBoxLayout(gb3)
@@ -1898,6 +2110,12 @@ if _QT_AVAILABLE:
             self.canvas.equal_scale = bool(on)
             self.canvas.update()
 
+        def toggle_only_selected(self, on):
+            self.canvas.only_selected = bool(on)
+            self.canvas.update()
+            self.statusBar().showMessage(
+                "선택한 점만 표시: %s" % ("켜짐" if on else "꺼짐 (모든 점 표시)"))
+
         def on_mode_changed(self, idx):
             mode = self.cb_mode.itemData(idx) or "auto"
             self.canvas.set_drag_mode(mode)
@@ -1912,6 +2130,7 @@ if _QT_AVAILABLE:
             self.refresh_validity()
             self.refresh_raw()
             self._update_title()
+            self._update_selinfo()
             self.canvas.update()
 
         def _sync_spin_ranges(self):
@@ -1982,9 +2201,9 @@ if _QT_AVAILABLE:
                                 Qt.AlignmentFlag.AlignRight |
                                 Qt.AlignmentFlag.AlignVCenter)
                             tbl.setItem(i + 1, j + 1, it)
-                    # highlight the selected node
-                    i, j = self._node
-                    if 0 <= i < d.n_rows and 0 <= j < d.n_cols:
+                    # highlight every selected node
+                    nodes = set(self.selection_nodes())
+                    for (i, j) in nodes:
                         sel = tbl.item(i + 1, j + 1)
                         if sel is not None:
                             sel.setBackground(QBrush(QColor("#fde68a")))
@@ -2094,14 +2313,30 @@ if _QT_AVAILABLE:
             items = tbl.selectedItems()
             if not items:
                 return
-            it = items[0]
             d = self.doc
-            i = min(max(it.row() - 1, 0), d.n_rows - 1)
-            j = min(max(it.column() - 1, 0), d.n_cols - 1)
+            # 표에서 여러 칸을 끌어 선택하면 그 점들이 캔버스에서도 함께 선택된다.
+            nodes = set()
+            for it in items:
+                if it.row() < 1 or it.column() < 1:
+                    continue                  # 머리글(노드 번호) 칸 무시
+                i = min(max(it.row() - 1, 0), d.n_rows - 1)
+                j = min(max(it.column() - 1, 0), d.n_cols - 1)
+                nodes.add((i, j))
+            if not nodes:
+                it = items[0]
+                i = min(max(it.row() - 1, 0), d.n_rows - 1)
+                j = min(max(it.column() - 1, 0), d.n_cols - 1)
+                nodes = {(i, j)}
+            self._block = True
+            try:
+                self.canvas.set_selection(nodes)
+            finally:
+                self._block = False
+            i, j = self.canvas.sel
             self._node = (i, j)
-            self.canvas.sel = (i, j)
             self._sync_spin_ranges()
             self.canvas.update()
+            self._update_selinfo()
 
         def on_node_selected(self, i, j):
             self._node = (i, j)
@@ -2160,9 +2395,11 @@ if _QT_AVAILABLE:
                 self._block = False
             self.refresh_val_only()
             self._update_title()
+            self._update_selinfo()
             self.statusBar().showMessage(
-                "드래그 중: i=%d j=%d   z=%.3f  r=%.3f"
-                % (i + 1, j + 1, d.z(i, j), d.r(i, j)))
+                "드래그 중: i=%d j=%d   z=%.3f  r=%.3f   (선택 %d 점)"
+                % (i + 1, j + 1, d.z(i, j), d.r(i, j),
+                   len(self.selection_nodes())))
 
         def on_canvas_changed(self):
             if self.doc is None:
@@ -2203,6 +2440,114 @@ if _QT_AVAILABLE:
             self.statusBar().showMessage(
                 "노드 i=%d j=%d 값을 z=%.3f, r=%.3f 로 설정"
                 % (i + 1, j + 1, self.sp_z.value(), self.sp_r.value()))
+
+        # -- batch move of the current selection ------------------------------
+        def selection_nodes(self):
+            """The canvas selection clipped to the mesh, as a sorted list."""
+            d = self.doc
+            if d is None:
+                return []
+            canvas_sel = getattr(self.canvas, "selection", None)
+            if canvas_sel:
+                nodes = {(i, j) for (i, j) in canvas_sel
+                         if 0 <= i < d.n_rows and 0 <= j < d.n_cols}
+            else:
+                nodes = set()
+            if not nodes:
+                i, j = self._node
+                if 0 <= i < d.n_rows and 0 <= j < d.n_cols:
+                    nodes = {(i, j)}
+            return sorted(nodes)
+
+        def _update_selinfo(self):
+            lb = getattr(self, "lb_selinfo", None)
+            if lb is None:
+                return
+            n = len(self.selection_nodes())
+            d = self.doc
+            if d is None:
+                lb.setText("선택: 없음")
+                return
+            lb.setText(
+                "선택: %d / %d 점  (전체 %d x %d)"
+                % (n, d.n_rows * d.n_cols, d.n_cols, d.n_rows))
+
+        def nudge_selection(self, dz, dr):
+            """Move every selected node by (dz, dr) as a single undo step."""
+            d = self.doc
+            if d is None:
+                return
+            nodes = self.selection_nodes()
+            if not nodes:
+                return
+            if not dz and not dr:
+                self.statusBar().showMessage("이동량이 0 입니다. Δz / Δr 을 입력하세요.")
+                return
+            self.push_undo("선택 점 일괄 이동")
+            for (i, j) in nodes:
+                z, r = d.node(i, j)
+                d.set_node(i, j, z + dz, r + dr)
+            self._block = True
+            try:
+                self.fill_tables()
+            finally:
+                self._block = False
+            self._sync_spin_ranges()
+            self.refresh_validity()
+            self.refresh_raw()
+            self._update_title()
+            self._update_selinfo()
+            self.canvas.update()
+            self.statusBar().showMessage(
+                "선택한 %d 개 점을 z %+.3f mm, r %+.3f mm 만큼 이동했습니다."
+                % (len(nodes), dz, dr))
+
+        def select_all_nodes(self):
+            if self.doc is None:
+                return
+            self.canvas.select_all()
+            self.on_selection_changed()
+
+        def select_no_nodes(self):
+            if self.doc is None:
+                return
+            i, j = self._node
+            self.canvas.set_selection({(i, j)})
+            self.on_selection_changed()
+
+        def select_rect_hint(self):
+            self.statusBar().showMessage(
+                "캔버스에서 Shift+클릭하면 기준 점에서 클릭한 점까지 사각형으로 "
+                "선택됩니다. Ctrl+클릭은 하나씩 추가/해제입니다.")
+
+        def on_selection_changed(self):
+            """Canvas selection changed: refresh the info label and the tables."""
+            self._update_selinfo()
+            self.canvas.update()
+            self._highlight_table_selection()
+
+        def _highlight_table_selection(self):
+            d = self.doc
+            if d is None:
+                return
+            nodes = set(self.selection_nodes())
+            self._block = True
+            try:
+                for tbl in (self.tbl_z, self.tbl_r):
+                    if (tbl.rowCount() != d.n_rows + 1
+                            or tbl.columnCount() != d.n_cols + 1):
+                        continue
+                    for i in range(d.n_rows):
+                        for j in range(d.n_cols):
+                            it = tbl.item(i + 1, j + 1)
+                            if it is None:
+                                continue
+                            if (i, j) in nodes:
+                                it.setBackground(QBrush(QColor("#fde68a")))
+                            else:
+                                it.setBackground(QBrush(Qt.BrushStyle.NoBrush))
+            finally:
+                self._block = False
 
         def rename_nodes(self):
             d = self.doc
