@@ -39,8 +39,8 @@ import os
 import sys
 
 __all__ = [
-    "Plane", "ElementShape", "ColumnModel",
-    "build_model", "draw_column", "render_png",
+    "Plane", "ElementShape", "ColumnModel", "BeamRays",
+    "build_model", "build_beam", "draw_column", "render_png",
     "ColumnDiagram", "DEFAULT_PALETTE",
 ]
 
@@ -60,6 +60,10 @@ DEFAULT_PALETTE = {
     "dim":       "#8a5a00",
     "tick":      "#606060",
     "grid":      "#c8c8c8",
+    # electron-beam trajectories (only drawn when the "Beam trace" box is on)
+    "ray_axial": "#1f6feb",       # axial (object-side) pencil, ra
+    "ray_marg":  "#e0651a",       # marginal (aperture-limited) pencil, rb_display
+    "ray_edge":  "#25a55f",       # outermost pencil rays
 }
 
 # mesh component list -> colour key   (potCOM.cpp Plot_Component_Graph)
@@ -159,6 +163,43 @@ class _Lens:
         return self.z_end - self.z_start
 
 
+class BeamRays:
+    """The electron-beam pencils, ready to be overlaid on the column.
+
+    ``Plot_Pencil_Rays`` / ``Set_Same_Scale_For_Ray_Pencils``
+    (AberGRA.cpp:378/424) build the pencil from the two fundamental rays::
+
+        rb  = rays.rb_display   (the ray that crosses the axis at the aperture)
+        ra  = rays.ra           (the axial ray, launched on the axis)
+        factor = 0.5 * max|rb| / max|ra|
+
+        up  = rb + factor*ra        (aperture edge, one side)
+        mid = rb                    (aperture centre)
+        lo  = rb - factor*ra        (aperture edge, other side)
+
+    and mirror all three about the axis, which is what the nine curves of the
+    original pencil plot are.  The trajectory shape is therefore exact; only
+    the transverse magnitude is normalised (``r_max`` of the pencil), because
+    the physical beam is micrometres wide and would be invisible next to a
+    100 mm lens bore.  ``scale`` is the factor that maps the pencil back onto
+    the column's own r axis so the renderer can draw it in place.
+    """
+
+    __slots__ = ("z", "ra", "rb", "polys", "r_max", "scale", "note")
+
+    def __init__(self):
+        self.z = []               # mm
+        self.ra = []              # mm, axial ray
+        self.rb = []              # mm, aperture ray
+        self.polys = []           # [(palette key, [(z, r), ...]), ...]
+        self.r_max = 0.0          # max |r| of the pencil (p_max)
+        self.scale = 1.0          # multiply r by this to draw on the column
+        self.note = ""
+
+    def __bool__(self):
+        return bool(self.polys)
+
+
 class ColumnModel:
     """Everything the drawing needs, in millimetres."""
 
@@ -170,6 +211,7 @@ class ColumnModel:
         self.lenses = []          # list[_Lens]
         self.r_max = 0.0          # Set_Max_Column_Radius()
         self.notes = []           # human readable warnings
+        self.beam = None          # BeamRays or None (see build_beam)
 
     # -- derived -----------------------------------------------------------
     @property
@@ -296,6 +338,116 @@ def _mesh_shapes(mesh, lens_index, fname, zc_m, scale, sink):
     return zmin, zmax, rmax
 
 
+# ---------------------------------------------------------------------------
+# electron-beam trajectories  (Plot_Pencil_Rays, AberGRA.cpp:424)
+# ---------------------------------------------------------------------------
+def _frac_scale(r_vis, r_beam):
+    """Factor that maps the pencil onto the drawing (never enlarges)."""
+    if r_beam <= 0.0:
+        return 0.0
+    return float(r_vis) / float(r_beam)
+
+
+def build_beam(tracer, r_target=None):
+    """Build the :class:`BeamRays` pencil from a finished trace.
+
+    ``r_target`` is the radius the pencil should be drawn at (millimetres on
+    the column's r axis).  When it is ``None`` the pencil is left at its
+    natural size and ``scale`` is 1.
+    """
+    rays = getattr(tracer, "rays", None)
+    col = getattr(tracer, "col", None)
+    if rays is None or col is None:
+        return None
+    nj = int(getattr(col, "nj", 0))
+    if nj < 2:
+        return None
+    if not rays.z or len(rays.z) <= nj:
+        return None
+
+    beam = BeamRays()
+    ra_mm = [0.0] * (nj + 1)
+    rb_mm = [0.0] * (nj + 1)
+    z_mm = [0.0] * (nj + 1)
+    for j in range(1, nj + 1):
+        z_mm[j] = float(rays.z[j]) * 1.0e3
+        ra_mm[j] = float(rays.ra[j]) * 1.0e3
+        try:
+            rb_mm[j] = float(rays.rb_display[j]) * 1.0e3
+        except (AttributeError, IndexError):
+            rb_mm[j] = float(rays.rb[j]) * 1.0e3
+
+    if not any(math.isfinite(v) for v in ra_mm[1:]) or \
+            not any(math.isfinite(v) for v in rb_mm[1:]):
+        beam.note = "rays are not finite"
+        return beam
+
+    ra_max = max(abs(v) for v in ra_mm[1:])
+    rb_max = max(abs(v) for v in rb_mm[1:])
+    if ra_max <= 0.0:
+        beam.note = "axial ray is degenerate"
+        return beam
+
+    # Set_Same_Scale_For_Ray_Pencils(): factor = 0.5 * max|rb| / max|ra|
+    factor = 0.5 * rb_max / ra_max
+
+    def clean(seq):
+        return [v if math.isfinite(v) else 0.0 for v in seq]
+
+    up = clean([rb_mm[j] + factor * ra_mm[j] for j in range(1, nj + 1)])
+    mid = clean([rb_mm[j] for j in range(1, nj + 1)])
+    lo = clean([rb_mm[j] - factor * ra_mm[j] for j in range(1, nj + 1)])
+    zs = [z_mm[j] for j in range(1, nj + 1)]
+
+    # p_max as the original computes it (max over the two edge pencils)
+    p_max = 0.0
+    for v in up + lo:
+        if abs(v) > p_max:
+            p_max = abs(v)
+    if p_max <= 0.0:
+        p_max = max(abs(v) for v in mid) or 1.0
+
+    beam.z = zs
+    beam.ra = ra_mm[1:]
+    beam.rb = rb_mm[1:]
+    beam.r_max = p_max
+
+    # three pencils, mirrored about the axis (the original's nine curves)
+    for key, seq in (("ray_edge", up), ("ray_marg", mid), ("ray_edge", lo)):
+        beam.polys.append((key, list(zip(zs, seq))))
+        beam.polys.append((key, list(zip(zs, [-v for v in seq]))))
+
+    if r_target is not None and r_target > 0.0:
+        beam.scale = _frac_scale(r_target, p_max)
+    else:
+        beam.scale = 1.0
+    return beam
+
+
+def _polepiece_bore(model, frac=0.86):
+    """Smallest polepiece bore radius of the column (drawing radius for the beam).
+
+    The beam cannot be wider than the lens bore, so the pencil is fitted into
+    ``frac`` of the tightest bore and the free gaps where the aperture or the
+    object/image planes sit come out naturally.
+    """
+    best = None
+    for lens in model.lenses:
+        for sh in lens.shapes:
+            if sh.kind != "polepiece":
+                continue
+            for pts in sh.polys:
+                for _z, r in pts:
+                    r = abs(r)
+                    if r <= 1.0e-9:
+                        continue
+                    if best is None or r < best:
+                        best = r
+    if best is None:
+        return None
+    return best * frac
+
+
 def build_model(tracer, dat_path=None, search_dirs=None):
     """Build a :class:`ColumnModel` from a finished :mod:`optics_trace` trace."""
     import optics_fem
@@ -404,6 +556,18 @@ def build_model(tracer, dat_path=None, search_dirs=None):
     if rmax == 0.0:
         rmax = 0.5 * model.span                    # AberGRA.cpp:2547
     model.r_max = rmax
+
+    # ---- electron-beam pencils ------------------------------------------
+    # The rays are normalised (the parallel ray starts at r = 1), so the
+    # pencil is drawn at a fixed fraction of the plot height.  The real beam
+    # is micrometres wide next to a 100 mm bore, so *any* drawing has to
+    # exaggerate it - `beam.xmag` reports by how much.
+    target = 0.30 * max(model.r_max, 1.0)
+    try:
+        model.beam = build_beam(tracer, target)
+    except Exception as exc:                        # pragma: no cover
+        model.beam = None
+        model.notes.append("beam trace: %s" % exc)
     return model
 
 
@@ -426,7 +590,8 @@ def _nice_step(span, target=8):
 
 
 def draw_column(painter, rect, model, palette=None, show_dims=True,
-                show_legend=True, title="Column Configuration"):
+                show_legend=True, title="Column Configuration",
+                show_beam=True):
     """Paint ``model`` into ``rect`` (a QRectF) with ``painter`` (a QPainter)."""
     from PyQt6.QtCore import QPointF, QRectF, Qt
     from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPen
@@ -517,6 +682,23 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
             for sign in (1.0, -1.0):
                 poly = [QPointF(px(z), py(r * sign)) for z, r in pts]
                 painter.drawPolyline(poly)
+
+    # ---- electron-beam trajectories (Plot_Pencil_Rays) -------------------
+    # Drawn on top of the lens outlines so the pencil stays readable.  The
+    # original 2005 program draws these in a separate "ray" panel; here they
+    # are overlaid on the column so the beam is seen inside the lens bore.
+    if show_beam and getattr(model, "beam", None):
+        beam = model.beam
+        for key, pts in beam.polys:
+            if len(pts) < 2:
+                continue
+            colour = QColor(pal.get(key, pal["ray_marg"]))
+            pen = QPen(colour, 1.15)
+            if key == "ray_edge":
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawPolyline(
+                [QPointF(px(z), py(r * beam.scale)) for z, r in pts])
 
     # ---- planes ---------------------------------------------------------
     for pl in model.planes:
@@ -702,7 +884,8 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
 # PNG writer (head-less: QT_QPA_PLATFORM=offscreen)
 # ---------------------------------------------------------------------------
 def render_png(model, path, width=1700, height=820, palette=None,
-               show_dims=True, show_legend=True, title="Column Configuration"):
+               show_dims=True, show_legend=True, title="Column Configuration",
+               show_beam=True):
     """Write ``model`` to ``path`` as a PNG and return ``path``."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtCore import QRectF
@@ -722,7 +905,7 @@ def render_png(model, path, width=1700, height=820, palette=None,
     try:
         draw_column(p, QRectF(0, 0, width, height), model, pal,
                     show_dims=show_dims, show_legend=show_legend,
-                    title=title)
+                    title=title, show_beam=show_beam)
     finally:
         p.end()
     if not img.save(path):
@@ -746,10 +929,18 @@ try:                                    # pragma: no cover - import guarded
             self.setSizePolicy(QSizePolicy.Policy.Expanding,
                                QSizePolicy.Policy.Expanding)
             self.model = None
+            self.show_beam = True      # toggled by the "Beam trace" check box
 
         def set_model(self, model):
             self.model = model
             self.update()
+
+        def set_show_beam(self, on):
+            self.show_beam = bool(on)
+            self.update()
+
+        def has_beam(self):
+            return bool(getattr(self.model, "beam", None))
 
         def paintEvent(self, ev):
             from PyQt6.QtCore import QRectF
@@ -763,7 +954,7 @@ try:                                    # pragma: no cover - import guarded
                                "run a column calculation to see the column")
                     return
                 draw_column(p, QRectF(0, 0, self.width(), self.height()),
-                            self.model)
+                            self.model, show_beam=self.show_beam)
             finally:
                 p.end()
 

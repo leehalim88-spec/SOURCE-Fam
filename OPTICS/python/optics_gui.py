@@ -23,6 +23,7 @@ from PyQt6.QtCore import QPointF, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -33,6 +34,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSpinBox,
@@ -80,6 +82,7 @@ class FieldWorker(QThread):
     log = pyqtSignal(str)
     done = pyqtSignal(dict)
     failed = pyqtSignal(str, str)
+    prog = pyqtSignal(str, object)      # (stage, fraction or None)
 
     def __init__(self, path, outdir):
         super().__init__()
@@ -92,17 +95,22 @@ class FieldWorker(QThread):
             # cycle.  Without this heartbeat the window looks frozen and the
             # disabled Compute Field button seems like a bug.
             last = [0]
+            self.prog.emit("meshing", None)
 
             def progress(nit, eps):
-                if nit - last[0] >= 10 or nit <= 5:
+                if nit <= 5 or nit - last[0] >= 10:
                     last[0] = nit
                     self.log.emit("    ICCG %4d cycles   error %.2e"
                                   % (nit, eps))
+                    # the solver allows 1000 cycles; park the bar at 95%
+                    self.prog.emit("ICCG %d cycles" % nit,
+                                   min(0.95, nit / 1000.0))
 
             res = optics_fem.run(self.path, self.outdir, verbose=False,
                                  progress=progress)
             self.log.emit("  iterations = %d   eps = %.3e" %
                           (res.get("niter", 0), res.get("eps", 0.0)))
+            self.prog.emit("writing field files", 1.0)
             self.done.emit(res)
         except Exception:
             self.failed.emit(str(sys.exc_info()[1]), traceback.format_exc())
@@ -112,6 +120,7 @@ class TraceWorker(QThread):
     log = pyqtSignal(str)
     done = pyqtSignal(object)
     failed = pyqtSignal(str, str)
+    prog = pyqtSignal(str, object)      # (stage, fraction or None)
 
     def __init__(self, path):
         super().__init__()
@@ -121,9 +130,15 @@ class TraceWorker(QThread):
         try:
             # Route "field file missing -> computing" notes to the window log.
             optics_com.set_field_log(self.log.emit)
-            tr = optics_trace.trace(self.path)
+            self.prog.emit("reading input", 0.01)
+
+            def progress(stage, frac):
+                self.prog.emit(stage, frac)
+
+            tr = optics_trace.trace(self.path, progress=progress)
             for line in tr.log:
                 self.log.emit(line)
+            self.prog.emit("finished", 1.0)
             self.done.emit(tr)
         except Exception:
             self.failed.emit(str(sys.exc_info()[1]), traceback.format_exc())
@@ -462,7 +477,31 @@ class MainWindow(QMainWindow):
         self.ab_btn.clicked.connect(self.show_aber)
         row.addWidget(self.ab_btn)
         l2.addLayout(row)
+
+        # ---- beam trajectory toggle (Column tab overlay) ------------------
+        self.beam_chk = QCheckBox("Show electron-beam trajectories")
+        self.beam_chk.setChecked(True)
+        self.beam_chk.setToolTip(
+            "Overlay the traced beam pencils on the Column diagram\n"
+            "(axial ray, marginal ray through the aperture, edge rays).")
+        self.beam_chk.toggled.connect(self.toggle_beam)
+        l2.addWidget(self.beam_chk)
         lay.addWidget(g2)
+
+        # ---- progress gauge ----------------------------------------------
+        self.prog_box = QGroupBox("Progress")
+        lp = QVBoxLayout(self.prog_box)
+        self.prog_label = QLabel("idle")
+        self.prog_label.setStyleSheet("color:#8b96ab;")
+        lp.addWidget(self.prog_label)
+        self.prog = QProgressBar()
+        self.prog.setRange(0, 1000)
+        self.prog.setValue(0)
+        self.prog.setTextVisible(True)
+        self.prog.setFormat("%p%")
+        self.prog.setMinimumHeight(20)
+        lp.addWidget(self.prog)
+        lay.addWidget(self.prog_box)
 
         # ---- log
         g3 = QGroupBox("Log")
@@ -537,6 +576,55 @@ class MainWindow(QMainWindow):
         self.log.appendPlainText(s)
         self.statusBar().showMessage(s)
 
+    # -- progress gauge -----------------------------------------------------
+    def prog_start(self, label):
+        """Show the gauge as busy and say what is happening."""
+        self.prog_box.setVisible(True)
+        self.prog.setRange(0, 0)          # busy / indeterminate
+        self.prog.setFormat("%p%")
+        self.prog_label.setText(label)
+        self.statusBar().showMessage(label)
+        QApplication.processEvents()
+
+    def prog_update(self, stage, frac):
+        """``fn(stage, fraction)`` sink whether it comes from trace or FEM."""
+        try:
+            if isinstance(frac, (int, float)):
+                self.prog.setRange(0, 1000)
+                self.prog.setValue(max(0, min(1000, int(frac * 1000))))
+            self.prog_label.setText(stage)
+            self.statusBar().showMessage("%s  (%d%%)"
+                                         % (stage, int((frac or 0) * 100)))
+        except Exception:
+            pass
+
+    def prog_done(self, label="done"):
+        try:
+            self.prog.setRange(0, 1000)
+            self.prog.setValue(1000)
+            self.prog_label.setText(label)
+            self.statusBar().showMessage(label)
+        except Exception:
+            pass
+
+    def prog_fail(self, label="failed"):
+        try:
+            self.prog.setRange(0, 1000)
+            self.prog.setValue(0)
+            self.prog_label.setText(label)
+            self.statusBar().showMessage(label)
+        except Exception:
+            pass
+
+    # -- beam overlay toggle ------------------------------------------------
+    def toggle_beam(self, on):
+        """Show / hide the electron-beam trajectories on the Column tab."""
+        if self.p_col is None or not hasattr(self.p_col, "set_show_beam"):
+            return
+        self.p_col.set_show_beam(on)
+        self.statusBar().showMessage(
+            "Beam trajectories %s" % ("shown" if on else "hidden"))
+
     # -- stage 1 ------------------------------------------------------------
     def open_mesh(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -552,8 +640,10 @@ class MainWindow(QMainWindow):
             return
         self.say("Field calculation: %s" % os.path.basename(path))
         self.run_fem_btn.setEnabled(False)
+        self.prog_start("field calculation: %s" % os.path.basename(path))
         self.worker_fem = FieldWorker(path, os.path.dirname(os.path.abspath(path)))
         self.worker_fem.log.connect(self.say)
+        self.worker_fem.prog.connect(self.prog_update)
         self.worker_fem.done.connect(self.fem_done)
         self.worker_fem.failed.connect(self.fem_failed)
         self.worker_fem.start()
@@ -564,10 +654,12 @@ class MainWindow(QMainWindow):
         if res.get("pot"):
             self.say("  -> %s" % res.get("pot"))
         self.say("Field calculation finished.")
+        self.prog_done("field calculation finished")
         self.plot_field(res)
 
     def fem_failed(self, msg, tb):
         self.run_fem_btn.setEnabled(True)
+        self.prog_fail("field calculation failed")
         self.say("*** ERROR: %s" % msg)
         self.say(tb)
         QMessageBox.critical(self, "Field Calculation", msg)
@@ -623,14 +715,17 @@ class MainWindow(QMainWindow):
         self.say("Column calculation: %s" % os.path.basename(path))
         self.run_col_btn.setEnabled(False)
         self.trace_log.clear()
+        self.prog_start("column calculation: %s" % os.path.basename(path))
         self.worker_col = TraceWorker(path)
         self.worker_col.log.connect(self.trace_log.appendPlainText)
+        self.worker_col.prog.connect(self.prog_update)
         self.worker_col.done.connect(self.trace_done)
         self.worker_col.failed.connect(self.trace_failed)
         self.worker_col.start()
 
     def trace_failed(self, msg, tb):
         self.run_col_btn.setEnabled(True)
+        self.prog_fail("column calculation failed")
         self.say("*** ERROR: %s" % msg)
         self.say(tb)
         QMessageBox.critical(self, "Column Calculation", msg)
@@ -644,6 +739,7 @@ class MainWindow(QMainWindow):
         self.plot_rays(tr)
         self.plot_wrays(tr)
         self.plot_column(tr)
+        self.prog_done("column calculation finished")
 
     def plot_column(self, tr):
         if optics_layout is None or self.p_col is None:
@@ -654,10 +750,18 @@ class MainWindow(QMainWindow):
             self.say("Column diagram: %s" % exc)
             return
         self.p_col.set_model(model)
+        if hasattr(self.p_col, "set_show_beam"):
+            self.p_col.set_show_beam(self.beam_chk.isChecked())
         for n in model.notes:
             self.say("  %s" % n)
         self.say("Column: L = %.2f mm, r max = %.2f mm, %d element(s)"
                  % (model.span, model.r_max, len(model.lenses)))
+        b = getattr(model, "beam", None)
+        if b:
+            self.say("Beam trace: %d pencils, drawn at %+.1f mm "
+                     "(x%.0f exaggeration)"
+                     % (len(b.polys), b.r_max * b.scale,
+                        (b.scale / 1.0e3) if b.scale else 0.0))
 
     # -- results ------------------------------------------------------------
     def fill_results(self, tr):

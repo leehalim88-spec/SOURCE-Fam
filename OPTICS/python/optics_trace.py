@@ -353,7 +353,28 @@ class Tracer:
         self.log = []
         self.mcr_new = 0
         self.focus_fail = None
+        self._progress = None
         self._alloc(ai.column.nj)
+
+    # ------------------------------------------------------------- progress
+    def set_progress(self, fn):
+        """Install a ``fn(stage, fraction)`` sink for the long pipeline.
+
+        The GUI uses this to drive a progress bar: a column run is a 14 s job
+        of well over a thousand RK4 steps, and without a heartbeat the window
+        looks frozen.  ``fraction`` is 0..1, or ``None`` when the remaining
+        work cannot be estimated (the bar then animates).
+        """
+        self._progress = fn
+
+    def report(self, stage, frac=None):
+        fn = self._progress
+        if fn is None:
+            return
+        try:
+            fn(stage, frac)
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- helpers
     @property
@@ -1856,6 +1877,9 @@ class Tracer:
             r.rai_ini[m] = r.rai[m]
 
         for cycle in range(1, 51):
+            # 10% .. 90% of the bar belongs to the autofocus cycles
+            self.report("autofocus cycle %d" % cycle,
+                        0.10 + 0.80 * min(cycle - 1, 50) / 50.0)
             avar0 = avar[:]
             damp1 = 0.02
             damp2 = 0.0
@@ -2154,7 +2178,14 @@ class Tracer:
     # Top level (AberMain.cpp : RunClick / PreSetup)
     # ======================================================================
     def run(self, progress=None):
-        """``PreSetup`` + ``RunClick`` for a non-interactive session."""
+        """``PreSetup`` + ``RunClick`` for a non-interactive session.
+
+        ``progress`` is an optional ``fn(stage, fraction)`` sink used by the
+        GUI progress bar (see :meth:`set_progress`).
+        """
+        if progress is not None:
+            self.set_progress(progress)
+        self.report("setup", 0.02)
         self.ai.FocusStatus = "Auto"
         if self.f.mcr > 0:
             self.af.wg = [0.0] * (self.f.mcr + 3)
@@ -2163,16 +2194,22 @@ class Tracer:
                 self.af.wg[i] = 1.0
                 self.af.eps[i] = 1.0e-9
 
+            self.report("field regions", 0.06)
             self.divide_column_into_field_regions()
             self.reset_number_of_intervals()
             self.compute_mcr_from_keyword()
+            self.report("autofocus", 0.10)
             self.do_autofocus_cycles()
+            self.report("aperture", 0.92)
             self.modify_paraxial_rays_for_aperture_case(self.rays.wb)
             self.modify_rb_ray_for_aperture_case()
         else:
+            self.report("image plane", 0.10)
             self.find_image_planes()
+            self.report("aperture", 0.92)
             self.modify_paraxial_rays_for_aperture_case(self.rays.wb)
             self.modify_rb_ray_for_aperture_case()
+        self.report("done", 1.0)
         return self
 
     def compute_mcr_from_keyword(self):

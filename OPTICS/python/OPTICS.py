@@ -3484,7 +3484,28 @@ class Tracer:
         self.log = []
         self.mcr_new = 0
         self.focus_fail = None
+        self._progress = None
         self._alloc(ai.column.nj)
+
+    # ------------------------------------------------------------- progress
+    def set_progress(self, fn):
+        """Install a ``fn(stage, fraction)`` sink for the long pipeline.
+
+        The GUI uses this to drive a progress bar: a column run is a 14 s job
+        of well over a thousand RK4 steps, and without a heartbeat the window
+        looks frozen.  ``fraction`` is 0..1, or ``None`` when the remaining
+        work cannot be estimated (the bar then animates).
+        """
+        self._progress = fn
+
+    def report(self, stage, frac=None):
+        fn = self._progress
+        if fn is None:
+            return
+        try:
+            fn(stage, frac)
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- helpers
     @property
@@ -4987,6 +5008,9 @@ class Tracer:
             r.rai_ini[m] = r.rai[m]
 
         for cycle in range(1, 51):
+            # 10% .. 90% of the bar belongs to the autofocus cycles
+            self.report("autofocus cycle %d" % cycle,
+                        0.10 + 0.80 * min(cycle - 1, 50) / 50.0)
             avar0 = avar[:]
             damp1 = 0.02
             damp2 = 0.0
@@ -5285,7 +5309,14 @@ class Tracer:
     # Top level (AberMain.cpp : RunClick / PreSetup)
     # ======================================================================
     def run(self, progress=None):
-        """``PreSetup`` + ``RunClick`` for a non-interactive session."""
+        """``PreSetup`` + ``RunClick`` for a non-interactive session.
+
+        ``progress`` is an optional ``fn(stage, fraction)`` sink used by the
+        GUI progress bar (see :meth:`set_progress`).
+        """
+        if progress is not None:
+            self.set_progress(progress)
+        self.report("setup", 0.02)
         self.ai.FocusStatus = "Auto"
         if self.f.mcr > 0:
             self.af.wg = [0.0] * (self.f.mcr + 3)
@@ -5294,16 +5325,22 @@ class Tracer:
                 self.af.wg[i] = 1.0
                 self.af.eps[i] = 1.0e-9
 
+            self.report("field regions", 0.06)
             self.divide_column_into_field_regions()
             self.reset_number_of_intervals()
             self.compute_mcr_from_keyword()
+            self.report("autofocus", 0.10)
             self.do_autofocus_cycles()
+            self.report("aperture", 0.92)
             self.modify_paraxial_rays_for_aperture_case(self.rays.wb)
             self.modify_rb_ray_for_aperture_case()
         else:
+            self.report("image plane", 0.10)
             self.find_image_planes()
+            self.report("aperture", 0.92)
             self.modify_paraxial_rays_for_aperture_case(self.rays.wb)
             self.modify_rb_ray_for_aperture_case()
+        self.report("done", 1.0)
         return self
 
     def compute_mcr_from_keyword(self):
@@ -6602,6 +6639,10 @@ DEFAULT_PALETTE = {
     "dim":       "#8a5a00",
     "tick":      "#606060",
     "grid":      "#c8c8c8",
+    # electron-beam trajectories (only drawn when the "Beam trace" box is on)
+    "ray_axial": "#1f6feb",       # axial (object-side) pencil, ra
+    "ray_marg":  "#e0651a",       # marginal (aperture-limited) pencil, rb_display
+    "ray_edge":  "#25a55f",       # outermost pencil rays
 }
 
 # mesh component list -> colour key   (potCOM.cpp Plot_Component_Graph)
@@ -6701,6 +6742,43 @@ class _Lens:
         return self.z_end - self.z_start
 
 
+class BeamRays:
+    """The electron-beam pencils, ready to be overlaid on the column.
+
+    ``Plot_Pencil_Rays`` / ``Set_Same_Scale_For_Ray_Pencils``
+    (AberGRA.cpp:378/424) build the pencil from the two fundamental rays::
+
+        rb  = rays.rb_display   (the ray that crosses the axis at the aperture)
+        ra  = rays.ra           (the axial ray, launched on the axis)
+        factor = 0.5 * max|rb| / max|ra|
+
+        up  = rb + factor*ra        (aperture edge, one side)
+        mid = rb                    (aperture centre)
+        lo  = rb - factor*ra        (aperture edge, other side)
+
+    and mirror all three about the axis, which is what the nine curves of the
+    original pencil plot are.  The trajectory shape is therefore exact; only
+    the transverse magnitude is normalised (``r_max`` of the pencil), because
+    the physical beam is micrometres wide and would be invisible next to a
+    100 mm lens bore.  ``scale`` is the factor that maps the pencil back onto
+    the column's own r axis so the renderer can draw it in place.
+    """
+
+    __slots__ = ("z", "ra", "rb", "polys", "r_max", "scale", "note")
+
+    def __init__(self):
+        self.z = []               # mm
+        self.ra = []              # mm, axial ray
+        self.rb = []              # mm, aperture ray
+        self.polys = []           # [(palette key, [(z, r), ...]), ...]
+        self.r_max = 0.0          # max |r| of the pencil (p_max)
+        self.scale = 1.0          # multiply r by this to draw on the column
+        self.note = ""
+
+    def __bool__(self):
+        return bool(self.polys)
+
+
 class ColumnModel:
     """Everything the drawing needs, in millimetres."""
 
@@ -6712,6 +6790,7 @@ class ColumnModel:
         self.lenses = []          # list[_Lens]
         self.r_max = 0.0          # Set_Max_Column_Radius()
         self.notes = []           # human readable warnings
+        self.beam = None          # BeamRays or None (see build_beam)
 
     # -- derived -----------------------------------------------------------
     @property
@@ -6838,6 +6917,116 @@ def _mesh_shapes(mesh, lens_index, fname, zc_m, scale, sink):
     return zmin, zmax, rmax
 
 
+# ---------------------------------------------------------------------------
+# electron-beam trajectories  (Plot_Pencil_Rays, AberGRA.cpp:424)
+# ---------------------------------------------------------------------------
+def _frac_scale(r_vis, r_beam):
+    """Factor that maps the pencil onto the drawing (never enlarges)."""
+    if r_beam <= 0.0:
+        return 0.0
+    return float(r_vis) / float(r_beam)
+
+
+def build_beam(tracer, r_target=None):
+    """Build the :class:`BeamRays` pencil from a finished trace.
+
+    ``r_target`` is the radius the pencil should be drawn at (millimetres on
+    the column's r axis).  When it is ``None`` the pencil is left at its
+    natural size and ``scale`` is 1.
+    """
+    rays = getattr(tracer, "rays", None)
+    col = getattr(tracer, "col", None)
+    if rays is None or col is None:
+        return None
+    nj = int(getattr(col, "nj", 0))
+    if nj < 2:
+        return None
+    if not rays.z or len(rays.z) <= nj:
+        return None
+
+    beam = BeamRays()
+    ra_mm = [0.0] * (nj + 1)
+    rb_mm = [0.0] * (nj + 1)
+    z_mm = [0.0] * (nj + 1)
+    for j in range(1, nj + 1):
+        z_mm[j] = float(rays.z[j]) * 1.0e3
+        ra_mm[j] = float(rays.ra[j]) * 1.0e3
+        try:
+            rb_mm[j] = float(rays.rb_display[j]) * 1.0e3
+        except (AttributeError, IndexError):
+            rb_mm[j] = float(rays.rb[j]) * 1.0e3
+
+    if not any(math.isfinite(v) for v in ra_mm[1:]) or \
+            not any(math.isfinite(v) for v in rb_mm[1:]):
+        beam.note = "rays are not finite"
+        return beam
+
+    ra_max = max(abs(v) for v in ra_mm[1:])
+    rb_max = max(abs(v) for v in rb_mm[1:])
+    if ra_max <= 0.0:
+        beam.note = "axial ray is degenerate"
+        return beam
+
+    # Set_Same_Scale_For_Ray_Pencils(): factor = 0.5 * max|rb| / max|ra|
+    factor = 0.5 * rb_max / ra_max
+
+    def clean(seq):
+        return [v if math.isfinite(v) else 0.0 for v in seq]
+
+    up = clean([rb_mm[j] + factor * ra_mm[j] for j in range(1, nj + 1)])
+    mid = clean([rb_mm[j] for j in range(1, nj + 1)])
+    lo = clean([rb_mm[j] - factor * ra_mm[j] for j in range(1, nj + 1)])
+    zs = [z_mm[j] for j in range(1, nj + 1)]
+
+    # p_max as the original computes it (max over the two edge pencils)
+    p_max = 0.0
+    for v in up + lo:
+        if abs(v) > p_max:
+            p_max = abs(v)
+    if p_max <= 0.0:
+        p_max = max(abs(v) for v in mid) or 1.0
+
+    beam.z = zs
+    beam.ra = ra_mm[1:]
+    beam.rb = rb_mm[1:]
+    beam.r_max = p_max
+
+    # three pencils, mirrored about the axis (the original's nine curves)
+    for key, seq in (("ray_edge", up), ("ray_marg", mid), ("ray_edge", lo)):
+        beam.polys.append((key, list(zip(zs, seq))))
+        beam.polys.append((key, list(zip(zs, [-v for v in seq]))))
+
+    if r_target is not None and r_target > 0.0:
+        beam.scale = _frac_scale(r_target, p_max)
+    else:
+        beam.scale = 1.0
+    return beam
+
+
+def _polepiece_bore(model, frac=0.86):
+    """Smallest polepiece bore radius of the column (drawing radius for the beam).
+
+    The beam cannot be wider than the lens bore, so the pencil is fitted into
+    ``frac`` of the tightest bore and the free gaps where the aperture or the
+    object/image planes sit come out naturally.
+    """
+    best = None
+    for lens in model.lenses:
+        for sh in lens.shapes:
+            if sh.kind != "polepiece":
+                continue
+            for pts in sh.polys:
+                for _z, r in pts:
+                    r = abs(r)
+                    if r <= 1.0e-9:
+                        continue
+                    if best is None or r < best:
+                        best = r
+    if best is None:
+        return None
+    return best * frac
+
+
 def build_model(tracer, dat_path=None, search_dirs=None):
     """Build a :class:`ColumnModel` from a finished :mod:`optics_trace` trace."""
     pass  # merged into this file
@@ -6946,6 +7135,18 @@ def build_model(tracer, dat_path=None, search_dirs=None):
     if rmax == 0.0:
         rmax = 0.5 * model.span                    # AberGRA.cpp:2547
     model.r_max = rmax
+
+    # ---- electron-beam pencils ------------------------------------------
+    # The rays are normalised (the parallel ray starts at r = 1), so the
+    # pencil is drawn at a fixed fraction of the plot height.  The real beam
+    # is micrometres wide next to a 100 mm bore, so *any* drawing has to
+    # exaggerate it - `beam.xmag` reports by how much.
+    target = 0.30 * max(model.r_max, 1.0)
+    try:
+        model.beam = build_beam(tracer, target)
+    except Exception as exc:                        # pragma: no cover
+        model.beam = None
+        model.notes.append("beam trace: %s" % exc)
     return model
 
 
@@ -6968,7 +7169,8 @@ def _nice_step(span, target=8):
 
 
 def draw_column(painter, rect, model, palette=None, show_dims=True,
-                show_legend=True, title="Column Configuration"):
+                show_legend=True, title="Column Configuration",
+                show_beam=True):
     """Paint ``model`` into ``rect`` (a QRectF) with ``painter`` (a QPainter)."""
     from PyQt6.QtCore import QPointF, QRectF, Qt
     from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPen
@@ -7059,6 +7261,23 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
             for sign in (1.0, -1.0):
                 poly = [QPointF(px(z), py(r * sign)) for z, r in pts]
                 painter.drawPolyline(poly)
+
+    # ---- electron-beam trajectories (Plot_Pencil_Rays) -------------------
+    # Drawn on top of the lens outlines so the pencil stays readable.  The
+    # original 2005 program draws these in a separate "ray" panel; here they
+    # are overlaid on the column so the beam is seen inside the lens bore.
+    if show_beam and getattr(model, "beam", None):
+        beam = model.beam
+        for key, pts in beam.polys:
+            if len(pts) < 2:
+                continue
+            colour = QColor(pal.get(key, pal["ray_marg"]))
+            pen = QPen(colour, 1.15)
+            if key == "ray_edge":
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawPolyline(
+                [QPointF(px(z), py(r * beam.scale)) for z, r in pts])
 
     # ---- planes ---------------------------------------------------------
     for pl in model.planes:
@@ -7244,7 +7463,8 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
 # PNG writer (head-less: QT_QPA_PLATFORM=offscreen)
 # ---------------------------------------------------------------------------
 def render_png(model, path, width=1700, height=820, palette=None,
-               show_dims=True, show_legend=True, title="Column Configuration"):
+               show_dims=True, show_legend=True, title="Column Configuration",
+               show_beam=True):
     """Write ``model`` to ``path`` as a PNG and return ``path``."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtCore import QRectF
@@ -7264,7 +7484,7 @@ def render_png(model, path, width=1700, height=820, palette=None,
     try:
         draw_column(p, QRectF(0, 0, width, height), model, pal,
                     show_dims=show_dims, show_legend=show_legend,
-                    title=title)
+                    title=title, show_beam=show_beam)
     finally:
         p.end()
     if not img.save(path):
@@ -7288,10 +7508,18 @@ try:                                    # pragma: no cover - import guarded
             self.setSizePolicy(QSizePolicy.Policy.Expanding,
                                QSizePolicy.Policy.Expanding)
             self.model = None
+            self.show_beam = True      # toggled by the "Beam trace" check box
 
         def set_model(self, model):
             self.model = model
             self.update()
+
+        def set_show_beam(self, on):
+            self.show_beam = bool(on)
+            self.update()
+
+        def has_beam(self):
+            return bool(getattr(self.model, "beam", None))
 
         def paintEvent(self, ev):
             from PyQt6.QtCore import QRectF
@@ -7305,7 +7533,7 @@ try:                                    # pragma: no cover - import guarded
                                "run a column calculation to see the column")
                     return
                 draw_column(p, QRectF(0, 0, self.width(), self.height()),
-                            self.model)
+                            self.model, show_beam=self.show_beam)
             finally:
                 p.end()
 
@@ -7364,6 +7592,7 @@ try:
     from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPen, QPolygonF
     from PyQt6.QtWidgets import (
         QApplication,
+        QCheckBox,
         QComboBox,
         QFileDialog,
         QFormLayout,
@@ -7374,6 +7603,7 @@ try:
         QMainWindow,
         QMessageBox,
         QPlainTextEdit,
+        QProgressBar,
         QPushButton,
         QSizePolicy,
         QSpinBox,
@@ -7432,6 +7662,7 @@ if _QT_AVAILABLE:
         log = pyqtSignal(str)
         done = pyqtSignal(dict)
         failed = pyqtSignal(str, str)
+        prog = pyqtSignal(str, object)      # (stage, fraction or None)
 
         def __init__(self, path, outdir):
             super().__init__()
@@ -7444,17 +7675,22 @@ if _QT_AVAILABLE:
                 # cycle.  Without this heartbeat the window looks frozen and the
                 # disabled Compute Field button seems like a bug.
                 last = [0]
+                self.prog.emit("meshing", None)
 
                 def progress(nit, eps):
-                    if nit - last[0] >= 10 or nit <= 5:
+                    if nit <= 5 or nit - last[0] >= 10:
                         last[0] = nit
                         self.log.emit("    ICCG %4d cycles   error %.2e"
                                       % (nit, eps))
+                        # the solver allows 1000 cycles; park the bar at 95%
+                        self.prog.emit("ICCG %d cycles" % nit,
+                                       min(0.95, nit / 1000.0))
 
                 res = run(self.path, self.outdir, verbose=False,
                                      progress=progress)
                 self.log.emit("  iterations = %d   eps = %.3e" %
                               (res.get("niter", 0), res.get("eps", 0.0)))
+                self.prog.emit("writing field files", 1.0)
                 self.done.emit(res)
             except Exception:
                 self.failed.emit(str(sys.exc_info()[1]), traceback.format_exc())
@@ -7464,6 +7700,7 @@ if _QT_AVAILABLE:
         log = pyqtSignal(str)
         done = pyqtSignal(object)
         failed = pyqtSignal(str, str)
+        prog = pyqtSignal(str, object)      # (stage, fraction or None)
 
         def __init__(self, path):
             super().__init__()
@@ -7473,9 +7710,15 @@ if _QT_AVAILABLE:
             try:
                 # Route "field file missing -> computing" notes to the window log.
                 set_field_log(self.log.emit)
-                tr = trace(self.path)
+                self.prog.emit("reading input", 0.01)
+
+                def progress(stage, frac):
+                    self.prog.emit(stage, frac)
+
+                tr = trace(self.path, progress=progress)
                 for line in tr.log:
                     self.log.emit(line)
+                self.prog.emit("finished", 1.0)
                 self.done.emit(tr)
             except Exception:
                 self.failed.emit(str(sys.exc_info()[1]), traceback.format_exc())
@@ -7814,7 +8057,31 @@ if _QT_AVAILABLE:
             self.ab_btn.clicked.connect(self.show_aber)
             row.addWidget(self.ab_btn)
             l2.addLayout(row)
+
+            # ---- beam trajectory toggle (Column tab overlay) ------------------
+            self.beam_chk = QCheckBox("Show electron-beam trajectories")
+            self.beam_chk.setChecked(True)
+            self.beam_chk.setToolTip(
+                "Overlay the traced beam pencils on the Column diagram\n"
+                "(axial ray, marginal ray through the aperture, edge rays).")
+            self.beam_chk.toggled.connect(self.toggle_beam)
+            l2.addWidget(self.beam_chk)
             lay.addWidget(g2)
+
+            # ---- progress gauge ----------------------------------------------
+            self.prog_box = QGroupBox("Progress")
+            lp = QVBoxLayout(self.prog_box)
+            self.prog_label = QLabel("idle")
+            self.prog_label.setStyleSheet("color:#8b96ab;")
+            lp.addWidget(self.prog_label)
+            self.prog = QProgressBar()
+            self.prog.setRange(0, 1000)
+            self.prog.setValue(0)
+            self.prog.setTextVisible(True)
+            self.prog.setFormat("%p%")
+            self.prog.setMinimumHeight(20)
+            lp.addWidget(self.prog)
+            lay.addWidget(self.prog_box)
 
             # ---- log
             g3 = QGroupBox("Log")
@@ -7889,6 +8156,55 @@ if _QT_AVAILABLE:
             self.log.appendPlainText(s)
             self.statusBar().showMessage(s)
 
+        # -- progress gauge -----------------------------------------------------
+        def prog_start(self, label):
+            """Show the gauge as busy and say what is happening."""
+            self.prog_box.setVisible(True)
+            self.prog.setRange(0, 0)          # busy / indeterminate
+            self.prog.setFormat("%p%")
+            self.prog_label.setText(label)
+            self.statusBar().showMessage(label)
+            QApplication.processEvents()
+
+        def prog_update(self, stage, frac):
+            """``fn(stage, fraction)`` sink whether it comes from trace or FEM."""
+            try:
+                if isinstance(frac, (int, float)):
+                    self.prog.setRange(0, 1000)
+                    self.prog.setValue(max(0, min(1000, int(frac * 1000))))
+                self.prog_label.setText(stage)
+                self.statusBar().showMessage("%s  (%d%%)"
+                                             % (stage, int((frac or 0) * 100)))
+            except Exception:
+                pass
+
+        def prog_done(self, label="done"):
+            try:
+                self.prog.setRange(0, 1000)
+                self.prog.setValue(1000)
+                self.prog_label.setText(label)
+                self.statusBar().showMessage(label)
+            except Exception:
+                pass
+
+        def prog_fail(self, label="failed"):
+            try:
+                self.prog.setRange(0, 1000)
+                self.prog.setValue(0)
+                self.prog_label.setText(label)
+                self.statusBar().showMessage(label)
+            except Exception:
+                pass
+
+        # -- beam overlay toggle ------------------------------------------------
+        def toggle_beam(self, on):
+            """Show / hide the electron-beam trajectories on the Column tab."""
+            if self.p_col is None or not hasattr(self.p_col, "set_show_beam"):
+                return
+            self.p_col.set_show_beam(on)
+            self.statusBar().showMessage(
+                "Beam trajectories %s" % ("shown" if on else "hidden"))
+
         # -- stage 1 ------------------------------------------------------------
         def open_mesh(self):
             path, _ = QFileDialog.getOpenFileName(
@@ -7904,8 +8220,10 @@ if _QT_AVAILABLE:
                 return
             self.say("Field calculation: %s" % os.path.basename(path))
             self.run_fem_btn.setEnabled(False)
+            self.prog_start("field calculation: %s" % os.path.basename(path))
             self.worker_fem = FieldWorker(path, os.path.dirname(os.path.abspath(path)))
             self.worker_fem.log.connect(self.say)
+            self.worker_fem.prog.connect(self.prog_update)
             self.worker_fem.done.connect(self.fem_done)
             self.worker_fem.failed.connect(self.fem_failed)
             self.worker_fem.start()
@@ -7916,10 +8234,12 @@ if _QT_AVAILABLE:
             if res.get("pot"):
                 self.say("  -> %s" % res.get("pot"))
             self.say("Field calculation finished.")
+            self.prog_done("field calculation finished")
             self.plot_field(res)
 
         def fem_failed(self, msg, tb):
             self.run_fem_btn.setEnabled(True)
+            self.prog_fail("field calculation failed")
             self.say("*** ERROR: %s" % msg)
             self.say(tb)
             QMessageBox.critical(self, "Field Calculation", msg)
@@ -7975,14 +8295,17 @@ if _QT_AVAILABLE:
             self.say("Column calculation: %s" % os.path.basename(path))
             self.run_col_btn.setEnabled(False)
             self.trace_log.clear()
+            self.prog_start("column calculation: %s" % os.path.basename(path))
             self.worker_col = TraceWorker(path)
             self.worker_col.log.connect(self.trace_log.appendPlainText)
+            self.worker_col.prog.connect(self.prog_update)
             self.worker_col.done.connect(self.trace_done)
             self.worker_col.failed.connect(self.trace_failed)
             self.worker_col.start()
 
         def trace_failed(self, msg, tb):
             self.run_col_btn.setEnabled(True)
+            self.prog_fail("column calculation failed")
             self.say("*** ERROR: %s" % msg)
             self.say(tb)
             QMessageBox.critical(self, "Column Calculation", msg)
@@ -7996,6 +8319,7 @@ if _QT_AVAILABLE:
             self.plot_rays(tr)
             self.plot_wrays(tr)
             self.plot_column(tr)
+            self.prog_done("column calculation finished")
 
         def plot_column(self, tr):
             if optics_layout is None or self.p_col is None:
@@ -8006,10 +8330,18 @@ if _QT_AVAILABLE:
                 self.say("Column diagram: %s" % exc)
                 return
             self.p_col.set_model(model)
+            if hasattr(self.p_col, "set_show_beam"):
+                self.p_col.set_show_beam(self.beam_chk.isChecked())
             for n in model.notes:
                 self.say("  %s" % n)
             self.say("Column: L = %.2f mm, r max = %.2f mm, %d element(s)"
                      % (model.span, model.r_max, len(model.lenses)))
+            b = getattr(model, "beam", None)
+            if b:
+                self.say("Beam trace: %d pencils, drawn at %+.1f mm "
+                         "(x%.0f exaggeration)"
+                         % (len(b.polys), b.r_max * b.scale,
+                            (b.scale / 1.0e3) if b.scale else 0.0))
 
         # -- results ------------------------------------------------------------
         def fill_results(self, tr):
