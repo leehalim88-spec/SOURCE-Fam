@@ -1505,6 +1505,11 @@ if _QT_AVAILABLE:
         byte layout the 2005 solver expects.
         """
 
+        # A .dat was written to disk (absolute path).  The unified studio
+        # listens for this so it can drop stale .axb/.pot field caches and
+        # re-run the field calculation automatically.
+        meshSaved = pyqtSignal(str)
+
         def __init__(self, path=None, parent=None):
             super().__init__(parent)
             self.doc = None
@@ -2076,6 +2081,8 @@ if _QT_AVAILABLE:
             self.refresh_raw()
             self.statusBar().showMessage(
                 "저장 완료: %s  (md5 %s)" % (path, self.doc.md5()))
+            # 알린다: 통합 창은 이 신호로 낡은 .axb/.pot 를 지우고 다시 계산한다.
+            self.meshSaved.emit(os.path.abspath(path))
             return True
 
         def _confirm_discard(self):

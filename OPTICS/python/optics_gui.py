@@ -379,6 +379,10 @@ class FileRow(QWidget):
 # main window
 # ---------------------------------------------------------------------------
 class MainWindow(QMainWindow):
+    # 통합 창(optics_studio)이 메쉬 편집 탭을 열 때 쓰는 훅.
+    # 값이 None 이면 메쉬 편집기를 별도 창으로 띄운다.
+    _mesh_host = None
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
@@ -460,6 +464,14 @@ class MainWindow(QMainWindow):
         self.run_fem_btn = QPushButton("Compute Field")
         self.run_fem_btn.clicked.connect(self.run_fem)
         row.addWidget(self.run_fem_btn)
+        # 메쉬 편집기로 바로 넘어가는 버튼 (통합 창에서는 같은 창의 탭으로 열림)
+        self.edit_mesh_btn = QPushButton("메쉬 편집")
+        self.edit_mesh_btn.setToolTip(
+            "지금 선택한 메쉬 .dat 를 편집기에서 엽니다.\n"
+            "통합 창에서는 같은 창의 '메쉬 편집' 탭으로 열리고,\n"
+            "저장하면 낡은 .axb/.pot 를 지우고 필드를 다시 계산합니다.")
+        self.edit_mesh_btn.clicked.connect(self.edit_mesh)
+        row.addWidget(self.edit_mesh_btn)
         l1.addLayout(row)
         lay.addWidget(g1)
 
@@ -631,6 +643,45 @@ class MainWindow(QMainWindow):
             self, "Open field mesh", "", "Mesh files (*.dat *.DAT);;All (*)")
         if path:
             self.mesh_row.set_path(path)
+
+    def edit_mesh(self):
+        """Open the current mesh .dat in the mesh editor.
+
+        In the unified studio ``_mesh_host`` is set and this hands the path to
+        the mesh tab; standalone it opens the editor as its own window.
+        """
+        host = MainWindow._mesh_host
+        path = self.mesh_row.path()
+        if not path:
+            # nothing picked yet: ask for one but do not touch the row
+            path, _ = QFileDialog.getOpenFileName(
+                self, "편집할 메쉬 .dat 선택", "",
+                "Mesh files (*.dat *.DAT);;All (*)")
+            if not path:
+                return
+            self.mesh_row.set_path(path)
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "메쉬 편집",
+                                "메쉬 파일을 찾을 수 없습니다.\n%s" % path)
+            return
+        if host is not None:
+            host.open_mesh_editor(os.path.abspath(path))
+            return
+        try:
+            import optics_meshedit
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "메쉬 편집",
+                "optics_meshedit.py 를 불러오지 못했습니다.\n\n%s" % exc)
+            return
+        if not optics_meshedit._QT_AVAILABLE:
+            QMessageBox.critical(self, "메쉬 편집",
+                                 "PyQt6 가 필요합니다.\n%s"
+                                 % optics_meshedit._QT_IMPORT_ERROR)
+            return
+        win = optics_meshedit.MeshEditorWindow(os.path.abspath(path))
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        win.show()
 
     def run_fem(self):
         path = self.mesh_row.path()
