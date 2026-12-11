@@ -209,6 +209,17 @@ class Row:
         except (IndexError, ValueError):
             return default
 
+    # -- drag support ------------------------------------------------------
+    def state(self):
+        """Exact copy of this row's editable state (used to undo a drag)."""
+        return (list(self.cells), list(self.ends), self.orig, self.dirty)
+
+    def restore_state(self, st):
+        self.cells = list(st[0])
+        self.ends = list(st[1])
+        self.orig = st[2]
+        self.dirty = st[3]
+
     def __len__(self):
         return len(self.cells)
 
@@ -788,10 +799,29 @@ except Exception as _exc:                          # pragma: no cover
 if _QT_AVAILABLE:
 
     DRAG_MODES = (
-        ("auto", "자동: 가로=z선, 세로=r선"),
-        ("line", "선 단위(열/행 전체)"),
-        ("node", "노드 하나만 (Shift=축 고정)"),
+        ("auto", "자동: 점=그 점만, 선=그 선 전체"),
+        ("line", "선 단위: z선 + r선 동시"),
+        ("node", "점 하나만 (Shift=축 고정)"),
     )
+
+    def _poly_hit(px, py, pts):
+        """Distance from a pixel to a polyline, plus the segment it hit."""
+        best_d, best_k = 1.0e18, 0
+        for k in range(len(pts) - 1):
+            ax, ay = pts[k].x(), pts[k].y()
+            bx, by = pts[k + 1].x(), pts[k + 1].y()
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 <= 1.0e-12:
+                t = 0.0
+            else:
+                t = ((px - ax) * dx + (py - ay) * dy) / l2
+                t = max(0.0, min(1.0, t))
+            qx, qy = ax + t * dx, ay + t * dy
+            dd = math.hypot(px - qx, py - qy)
+            if dd < best_d:
+                best_d, best_k = dd, k
+        return best_d, best_k
 
     PAL = {
         "bg": "#ffffff",
@@ -815,8 +845,10 @@ if _QT_AVAILABLE:
         """
 
         nodeSelected = pyqtSignal(int, int)
-        nodesChanged = pyqtSignal()
+        nodesChanged = pyqtSignal()     # full refresh (drag finished)
+        nodesDragged = pyqtSignal()     # light refresh (mid drag)
         dragStarted = pyqtSignal()
+        dragCancelled = pyqtSignal()    # press+release with no movement
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -831,9 +863,10 @@ if _QT_AVAILABLE:
             self.sel = (0, 0)
             self.zoom = 1.0
             self.center = None          # (z, r) at the widget centre
-            self._drag = None           # (i, j, z0, r0, px, py)
+            self._drag = None           # see mousePressEvent
             self._pan = None            # (px, py, center)
             self._hover = None
+            self.drop_hint = None       # set while a .dat is dragged over
 
         # -- model ---------------------------------------------------------
         def set_doc(self, doc):
@@ -911,6 +944,38 @@ if _QT_AVAILABLE:
                         bd, best = d, (i, j)
             return best
 
+        def _pick(self, px, py, tol=11.0):
+            """What is under the cursor: a node, a mesh line, or nothing.
+
+            Returns ``("node", i, j)``, ``("col", j)``, ``("row", i)`` or None.
+            A node wins over a line, and the nearer line wins over the farther
+            one -- this is what makes "just grab the line and pull" work.
+            """
+            d = self.doc
+            if not d:
+                return None
+            hit = self._node_at(px, py, tol)
+            if hit is not None:
+                return ("node", hit[0], hit[1])
+            best, bkind = None, None
+            for j in range(d.n_cols):
+                pts = [self.to_px(d.z(i, j), d.r(i, j))
+                       for i in range(d.n_rows)]
+                if len(pts) < 2:
+                    continue
+                dd, _k = _poly_hit(px, py, pts)
+                if dd <= tol and (best is None or dd < best):
+                    best, bkind = dd, ("col", j)
+            for i in range(d.n_rows):
+                pts = [self.to_px(d.z(i, j), d.r(i, j))
+                       for j in range(d.n_cols)]
+                if len(pts) < 2:
+                    continue
+                dd, _k = _poly_hit(px, py, pts)
+                if dd <= tol and (best is None or dd < best):
+                    best, bkind = dd, ("row", i)
+            return bkind
+
         # -- mouse ---------------------------------------------------------
         def mousePressEvent(self, ev):
             if self.doc is None:
@@ -923,58 +988,116 @@ if _QT_AVAILABLE:
                 return
             if btn != Qt.MouseButton.LeftButton:
                 return
-            hit = self._node_at(px, py)
+            hit = self._pick(px, py)
             if hit is None:
+                # clicking empty space just clears the selection
+                self._hover = None
+                self.update()
                 return
-            i, j = hit
-            self.sel = hit
-            self.nodeSelected.emit(i, j)
-            z0, r0 = self.doc.node(i, j)
-            self._drag = (i, j, z0, r0, px, py)
+
+            d = self.doc
+            # Snapshot the untouched geometry: every mouse-move recomputes the
+            # target from this snapshot, so a long drag never accumulates
+            # rounding error (the old code added the delta again and again).
+            base_z = [[d.z(i, j) for j in range(d.n_cols)]
+                      for i in range(d.n_rows)]
+            base_r = [[d.r(i, j) for j in range(d.n_cols)]
+                      for i in range(d.n_rows)]
+            if hit[0] == "node":
+                i, j = hit[1], hit[2]
+                self.sel = (i, j)
+                self.nodeSelected.emit(i, j)
+            elif hit[0] == "col":
+                j = hit[1]
+                self.sel = (self.sel[0], j)
+                self.nodeSelected.emit(self.sel[0], j)
+            else:
+                i = hit[1]
+                self.sel = (i, self.sel[1])
+                self.nodeSelected.emit(i, self.sel[1])
+
+            mode = self.drag_mode
+            if mode == "line":
+                kind = "both" if hit[0] == "node" else hit[0]
+            elif mode == "node":
+                kind = "node"
+            else:                                  # "auto"
+                kind = "node" if hit[0] == "node" else hit[0]
+
+            self._drag = {
+                "kind": kind,
+                "i": self.sel[0],
+                "j": self.sel[1],
+                "px": px,
+                "py": py,
+                "base_z": base_z,
+                "base_r": base_r,
+                "moved": False,
+                "z0": base_z[self.sel[0]][self.sel[1]],
+                "r0": base_r[self.sel[0]][self.sel[1]],
+            }
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
             self.dragStarted.emit()
             self.update()
+
+        def _apply_drag(self, px, py, shift):
+            """Recompute the mesh from the press-time snapshot (no drift)."""
+            g = self._drag
+            d = self.doc
+            sx, sy, _box, _b = self._scale()
+            dz = (px - g["px"]) / sx
+            dr = -(py - g["py"]) / sy
+            kind = g["kind"]
+            i, j = g["i"], g["j"]
+
+            if kind == "node":
+                if shift:
+                    # lock to the dominant axis
+                    if abs(dz) * sx >= abs(dr) * sy:
+                        dr = 0.0
+                    else:
+                        dz = 0.0
+                d.set_node(i, j, g["z0"] + dz, g["r0"] + dr)
+                g["moved"] = bool(dz or dr)
+                return
+
+            # Only the line being dragged is rewritten; every other cell keeps
+            # its original text (and its original byte layout on save).
+            if kind in ("col", "both"):
+                for ii in range(d.n_rows):
+                    d.set_z(ii, j, g["base_z"][ii][j] + dz)
+            if kind in ("row", "both"):
+                for jj in range(d.n_cols):
+                    d.set_r(i, jj, g["base_r"][i][jj] + dr)
+            g["moved"] = bool(dz or dr)
 
         def mouseMoveEvent(self, ev):
             px, py = ev.position().x(), ev.position().y()
             if self._pan is not None:
                 ox, oy, c0 = self._pan
-                sx, sy, box, _ = self._scale()
+                sx, sy, _box, _b = self._scale()
                 self.center = (c0[0] - (px - ox) / sx, c0[1] + (py - oy) / sy)
                 self.update()
                 return
             if self._drag is None:
                 if self.doc is not None:
-                    hit = self._node_at(px, py)
+                    hit = self._pick(px, py)
                     if hit != self._hover:
                         self._hover = hit
+                        if hit is None:
+                            self.setCursor(Qt.CursorShape.ArrowCursor)
+                        elif hit[0] == "node":
+                            self.setCursor(Qt.CursorShape.SizeAllCursor)
+                        elif hit[0] == "col":
+                            self.setCursor(Qt.CursorShape.SizeHorCursor)
+                        else:
+                            self.setCursor(Qt.CursorShape.SizeVerCursor)
                         self.update()
                 return
-            i, j, z0, r0, x0, y0 = self._drag
-            sx, sy, box, _ = self._scale()
-            dz = (px - x0) / sx
-            dr = -(py - y0) / sy
             mods = QApplication.keyboardModifiers()
-            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-
-            mode = self.drag_mode
-            if mode == "auto":
-                # a mesh line is what the physics needs: horizontal drag moves
-                # the z line (all rows at this column), vertical the r line.
-                if abs(dz) * sx >= abs(dr) * sy:
-                    self._set_zline(j, z0, dz)
-                else:
-                    self._set_rline(i, r0, dr)
-            elif mode == "line":
-                self._set_zline(j, z0, dz)
-                self._set_rline(i, r0, dr)
-            else:
-                if shift:
-                    if abs(dz) >= abs(dr):
-                        dr = 0.0
-                    else:
-                        dz = 0.0
-                self.doc.set_node(i, j, z0 + dz, r0 + dr)
-            self.nodesChanged.emit()
+            self._apply_drag(px, py,
+                             bool(mods & Qt.KeyboardModifier.ShiftModifier))
+            self.nodesDragged.emit()      # right hand numbers follow the mouse
             self.update()
 
         def _set_zline(self, j, z0, dz):
@@ -997,7 +1120,13 @@ if _QT_AVAILABLE:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
                 return
             if self._drag is not None:
+                moved = self._drag.get("moved")
                 self._drag = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                if not moved:
+                    # a plain click only selects the node, so drop the undo
+                    # entry that dragStarted pushed
+                    self.dragCancelled.emit()
                 self.nodesChanged.emit()
 
         def wheelEvent(self, ev):
@@ -1100,16 +1229,37 @@ if _QT_AVAILABLE:
 
             # mesh lines
             p.setBrush(Qt.BrushStyle.NoBrush)
+            hover_col = self._hover[1] if (self._hover
+                                           and self._hover[0] == "col") else None
+            hover_row = self._hover[1] if (self._hover
+                                           and self._hover[0] == "row") else None
+            drag = self._drag
+            drag_col = drag["j"] if (drag and drag["kind"] in ("col", "both")) else None
+            drag_row = drag["i"] if (drag and drag["kind"] in ("row", "both")) else None
             for j in range(d.n_cols):
                 poly = [self.to_px(d.z(i, j), d.r(i, j)) for i in range(d.n_rows)]
-                p.setPen(QPen(QColor(PAL["grid"]), 1.0))
+                if j == drag_col:
+                    pen = QPen(QColor(PAL["sel"]), 2.2)
+                elif j == hover_col:
+                    pen = QPen(QColor(PAL["sel"]), 1.8)
+                else:
+                    pen = QPen(QColor(PAL["grid"]), 1.0)
+                p.setPen(pen)
                 p.drawPolyline(QPolygonF(poly))
             for i in range(d.n_rows):
                 poly = [self.to_px(d.z(i, j), d.r(i, j)) for j in range(d.n_cols)]
-                p.setPen(QPen(QColor(PAL["grid"]), 1.0))
+                if i == drag_row:
+                    pen = QPen(QColor(PAL["sel"]), 2.2)
+                elif i == hover_row:
+                    pen = QPen(QColor(PAL["sel"]), 1.8)
+                else:
+                    pen = QPen(QColor(PAL["grid"]), 1.0)
+                p.setPen(pen)
                 p.drawPolyline(QPolygonF(poly))
 
             # nodes
+            hover_node = (self._hover[1], self._hover[2]) \
+                if (self._hover and self._hover[0] == "node") else None
             if self.show_nodes:
                 for i in range(d.n_rows):
                     for j in range(d.n_cols):
@@ -1118,10 +1268,10 @@ if _QT_AVAILABLE:
                             p.setBrush(QBrush(QColor(PAL["sel"])))
                             p.setPen(QPen(QColor(PAL["sel"]), 1.0))
                             p.drawEllipse(pt, 5.0, 5.0)
-                        elif (i, j) == self._hover:
+                        elif (i, j) == hover_node:
                             p.setBrush(QBrush(QColor(PAL["sel"])))
                             p.setPen(QPen(QColor(PAL["sel"]), 1.0))
-                            p.drawEllipse(pt, 4.0, 4.0)
+                            p.drawEllipse(pt, 5.0, 5.0)
                         else:
                             p.setBrush(QBrush(QColor(PAL["node"])))
                             p.setPen(QPen(QColor(PAL["node"]), 1.0))
@@ -1131,8 +1281,11 @@ if _QT_AVAILABLE:
             p.setFont(small)
             p.setPen(QColor(PAL["text"]))
             fm = p.fontMetrics()
-            p.drawText(QPointF(box.left(), box.bottom() + fm.height() + 4),
-                       "z (mm)")
+            # "z (mm)" goes on the second line under the right end of the axis
+            # so it never collides with the tick labels.
+            zw = fm.horizontalAdvance("z (mm)")
+            p.drawText(QPointF(box.right() - zw,
+                               box.bottom() + 2 * fm.height() + 4), "z (mm)")
             p.save()
             p.translate(12.0, box.top() + 4)
             p.rotate(-90)
@@ -1161,12 +1314,23 @@ if _QT_AVAILABLE:
                     p.setPen(QColor(PAL["sel"]))
                     p.drawText(QPointF(pt.x() + 8, pt.y() - 6), txt)
 
-            p.setPen(QPen(QColor("#94a3b8"), 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)      # otherwise the border rect
+            p.setPen(QPen(QColor("#94a3b8"), 1.0))  # floods the whole canvas
             p.drawRect(box)
             p.setPen(QColor(PAL["dim"]))
             p.drawText(QPointF(box.left(), box.top() - 8),
                        "%d z lines x %d r lines   zoom %.2fx   drag: %s"
                        % (d.n_cols, d.n_rows, self.zoom, self._mode_text()))
+
+            # drag & drop hint
+            if self.drop_hint:
+                p.setPen(QPen(QColor(PAL["sel"]), 2.0, Qt.PenStyle.DashLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(box.adjusted(2, 2, -2, -2))
+                p.setPen(QColor(PAL["sel"]))
+                p.setFont(base)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter,
+                           "여기에 놓으면 엽니다\n%s" % self.drop_hint)
             p.end()
 
         def _mode_text(self):
@@ -1215,6 +1379,7 @@ if _QT_AVAILABLE:
             self._last_dir = os.path.dirname(os.path.abspath(path)) if path else ""
             self.setWindowTitle("OPTICS 메쉬 편집기")
             self.resize(1340, 880)
+            self.setAcceptDrops(True)       # .dat 파일을 창에 끌어다 놓으면 열림
             self._build_ui()
             self._update_title()
             if path:
@@ -1225,7 +1390,9 @@ if _QT_AVAILABLE:
             self.canvas = MeshCanvas(self)
             self.canvas.nodeSelected.connect(self.on_node_selected)
             self.canvas.nodesChanged.connect(self.on_canvas_changed)
-            self.canvas.dragStarted.connect(lambda: self.push_undo("드래그"))
+            self.canvas.nodesDragged.connect(self.on_canvas_dragged)
+            self.canvas.dragStarted.connect(self.on_drag_started)
+            self.canvas.dragCancelled.connect(self.on_drag_cancelled)
 
             right = QTabWidget(self)
             right.addTab(self._build_grid_tab(), "값 표")
@@ -1292,6 +1459,17 @@ if _QT_AVAILABLE:
             for act in (self.act_undo, self.act_redo):
                 tb.addAction(act)
             tb.addSeparator()
+            tb.addWidget(QLabel(" 드래그: ", self))
+            self.cb_mode = QComboBox(self)
+            for key, text in DRAG_MODES:
+                self.cb_mode.addItem(text, key)
+            self.cb_mode.setToolTip(
+                "왼쪽 버튼으로 점이나 선을 끌어 메쉬를 옮깁니다.\n"
+                "자동: 점을 잡으면 그 점만, 선을 잡으면 그 선 전체가 움직입니다.\n"
+                "Shift 를 누르면 z/r 축 하나로 고정됩니다.")
+            self.cb_mode.currentIndexChanged.connect(self.on_mode_changed)
+            tb.addWidget(self.cb_mode)
+            tb.addSeparator()
             tb.addAction(self.act_fit)
             tb.addSeparator()
             for act in (self.act_labels, self.act_nodes, self.act_equal):
@@ -1321,6 +1499,60 @@ if _QT_AVAILABLE:
             for act in (self.act_fit, self.act_labels, self.act_nodes,
                         self.act_equal):
                 m.addAction(act)
+
+        # -- drag & drop a .dat onto the window -----------------------------
+        @staticmethod
+        def _dropped_dat(mime):
+            """First local file in the drop whose name looks like a mesh."""
+            if mime is None or not mime.hasUrls():
+                return None
+            found = None
+            for url in mime.urls():
+                if not url.isLocalFile():
+                    continue
+                p = url.toLocalFile()
+                if not os.path.isfile(p):
+                    continue
+                if found is None:
+                    found = p              # remember any file as a fallback
+                if p.lower().endswith(".dat"):
+                    return p
+            return found
+
+        def dragEnterEvent(self, ev):
+            p = self._dropped_dat(ev.mimeData())
+            if p:
+                ev.acceptProposedAction()
+                self.canvas.drop_hint = os.path.basename(p)
+                self.canvas.update()
+                self.statusBar().showMessage("놓으면 열립니다: %s"
+                                             % os.path.basename(p))
+            else:
+                ev.ignore()
+
+        def dragMoveEvent(self, ev):
+            if self._dropped_dat(ev.mimeData()):
+                ev.acceptProposedAction()
+            else:
+                ev.ignore()
+
+        def dragLeaveEvent(self, ev):
+            self.canvas.drop_hint = None
+            self.canvas.update()
+            ev.accept()
+
+        def dropEvent(self, ev):
+            self.canvas.drop_hint = None
+            self.canvas.update()
+            p = self._dropped_dat(ev.mimeData())
+            if not p:
+                ev.ignore()
+                return
+            ev.acceptProposedAction()
+            if self.doc is not None and self.doc.dirty:
+                if not self._confirm_discard():
+                    return
+            self._load_path(p, drop=True)
 
         # -- right hand side tabs ------------------------------------------
         def _make_table(self):
@@ -1507,12 +1739,17 @@ if _QT_AVAILABLE:
                     "OPTICS 메쉬 (*.dat);;모든 파일 (*)")
             if not path:
                 return
+            self._load_path(path)
+
+        def _load_path(self, path, drop=False):
+            """Load *path*; shared by the Open dialog and drag & drop."""
             try:
                 doc = MeshDoc.load(path)
             except Exception as exc:
-                QMessageBox.critical(self, "열기 실패",
-                                     "%s\n\n%s" % (path, exc))
-                return
+                QMessageBox.critical(
+                    self, "열기 실패",
+                    "%s\n\n%s\n\n메쉬 .dat 파일이 맞는지 확인하세요." % (path, exc))
+                return False
             self._last_dir = os.path.dirname(os.path.abspath(path))
             self._undo = []
             self._redo = []
@@ -1522,9 +1759,11 @@ if _QT_AVAILABLE:
             self._sync_spin_ranges()
             self.refresh_all()
             self.statusBar().showMessage(
-                "열었습니다: %s   (%d x %d, %d 블록)"
-                % (os.path.basename(path), doc.n_cols, doc.n_rows,
+                "%s: %s   (%d z선 x %d r선, 블록 %d개)"
+                % ("끌어다 놓음" if drop else "열었습니다",
+                   os.path.basename(path), doc.n_cols, doc.n_rows,
                    len(doc.sections)))
+            return True
 
         def new_from_template(self):
             keys = list(TEMPLATES.keys())
@@ -1657,6 +1896,12 @@ if _QT_AVAILABLE:
 
         def toggle_equal(self, on):
             self.canvas.equal_scale = bool(on)
+            self.canvas.update()
+
+        def on_mode_changed(self, idx):
+            mode = self.cb_mode.itemData(idx) or "auto"
+            self.canvas.set_drag_mode(mode)
+            self.statusBar().showMessage("드래그 모드: %s" % self.cb_mode.currentText())
             self.canvas.update()
 
         # -- refreshing -----------------------------------------------------
@@ -1871,6 +2116,53 @@ if _QT_AVAILABLE:
                 "노드 선택: i=%d (r 선 %d)  j=%d (z 선 %d)  z=%.3f  r=%.3f"
                 % (i + 1, self.doc.row_index(i), j + 1,
                    self.doc.col_index(j), self.doc.z(i, j), self.doc.r(i, j)))
+
+        # -- drag plumbing ---------------------------------------------------
+        def on_drag_started(self):
+            """Snapshot before the first movement so one drag = one undo step."""
+            self.push_undo("드래그")
+
+        def on_drag_cancelled(self):
+            """The user pressed and released without moving: drop that undo."""
+            if self._undo and self._undo[-1][0] == "드래그":
+                snap = self._undo[-1][1]
+                if self.doc is not None and self.doc.snapshot() == snap:
+                    self._undo.pop()
+
+        def on_canvas_dragged(self):
+            """Called on every mouse-move: refresh the numbers, not the layout.
+
+            Rebuilding the tables would reset the selection and fight the
+            drag, so only the cell text is rewritten in place.  That is what
+            makes the right-hand numbers track the mouse live.
+            """
+            d = self.doc
+            if d is None:
+                return
+            self._block = True
+            try:
+                for tbl, getter in ((self.tbl_z, d.z), (self.tbl_r, d.r)):
+                    if (tbl.rowCount() != d.n_rows + 1
+                            or tbl.columnCount() != d.n_cols + 1):
+                        continue
+                    for i in range(d.n_rows):
+                        for j in range(d.n_cols):
+                            it = tbl.item(i + 1, j + 1)
+                            if it is None:
+                                continue
+                            txt = "%.3f" % getter(i, j)
+                            if it.text() != txt:
+                                it.setText(txt)
+                i, j = self.canvas.sel
+                self._node = (i, j)
+                self._show_node_in_spins(i, j)
+            finally:
+                self._block = False
+            self.refresh_val_only()
+            self._update_title()
+            self.statusBar().showMessage(
+                "드래그 중: i=%d j=%d   z=%.3f  r=%.3f"
+                % (i + 1, j + 1, d.z(i, j), d.r(i, j)))
 
         def on_canvas_changed(self):
             if self.doc is None:
