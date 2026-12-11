@@ -44,6 +44,11 @@ SAMPLE_RTF = os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2_rtf",
                           "Cal(CL1,OL2).DAT")
 EXPECTED_RES = os.path.join(REPO, "OPTICS", "expected", "cal_cl1_ol2_rtf.res")
 
+#  second golden case -- same column, different image plane (Zi = 5.09 mm)
+SAMPLE_RTF2 = os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2_case2",
+                           "Cal(CL1,OL2).DAT")
+EXPECTED_RES2 = os.path.join(REPO, "OPTICS", "expected", "cal_cl1_ol2_case2.res")
+
 failures: list[str] = []
 
 
@@ -313,6 +318,50 @@ def test_res_writer(_tmp):
     check("CRLF 줄바꿈", "\r\n" in mine and "\n\n" not in mine.replace("\r\n", ""), "")
 
 
+def test_res_writer_case2(_tmp):
+    """두 번째 골든 케이스(Zi=5.09 mm) 재현. [7]"""
+    print("\n[7] res report -- optics_res vs expected/cal_cl1_ol2_case2.res")
+    import optics_res
+    import optics_trace
+
+    tr = optics_trace.trace(SAMPLE_RTF2)
+
+    # 추적 자체가 골든과 같은 값을 내는지 (excitation / rotation)
+    # .res 에 찍히는 excitation 은 파일 값 x 상대강도(amlb)
+    exc = [tr.ai.mlens[i].amlb * tr.ai.mlens[i].ex
+           for i in range(1, tr.col.nleb + 1)]
+    rot = tr.parpro.thi / (math.atan(1.0) / 45.0)
+    check("ML1 excitation = 1041.3172", abs(exc[0] - 1041.3172) < 5e-4, "%.4f" % exc[0])
+    check("ML2 excitation = 564.9795", abs(exc[1] - 564.9795) < 5e-4, "%.4f" % exc[1])
+    check("회전각 = 165.9279 deg", abs(rot - 165.9279) < 5e-4, "%.4f" % rot)
+
+    mine = optics_res.format_res(tr)
+    a = mine.split("\r\n")
+    with open(EXPECTED_RES2, "rb") as fp:
+        b = fp.read().decode("latin-1").split("\r\n")
+
+    check("줄 수 일치 (%d줄)" % len(b), len(a) == len(b),
+          "mine=%d ref=%d" % (len(a), len(b)))
+
+    lo, hi = 107, 182                      # 0-based: 개별 렌즈 블록
+    bad = [i for i in range(min(len(a), len(b)))
+           if a[i] != b[i] and not (lo <= i <= hi)]
+    check("개별 렌즈 블록 외 구간 완전 일치 (%d줄)" % (len(b) - (hi - lo + 1)),
+          not bad, "불일치 %d줄: %s" % (len(bad), bad[:5]))
+
+    for label, token in [
+            ("Zim", "-224.0800"),
+            ("Zi", "5.0900"),
+            ("Ai", "1.6086"),
+            ("L1 exc", "1041.3172"),
+            ("L2 exc", "564.9795"),
+            ("ANG.MAG", "358.6409"),
+            ("ROT", "165.9279")]:
+        check("%-10s %s" % (label, token), token in mine, "")
+
+    check("CRLF 줄바꿈", "\r\n" in mine and "\n\n" not in mine.replace("\r\n", ""), "")
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", "--only", default=None,
@@ -330,6 +379,7 @@ def main(argv):
         ("res", test_res_parity),
         ("aberr", test_aberrations),
         ("resrep", test_res_writer),
+        ("resrep2", test_res_writer_case2),
     ]
 
     with tempfile.TemporaryDirectory() as tmp:
