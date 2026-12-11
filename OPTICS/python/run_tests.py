@@ -40,6 +40,9 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 MANUAL = os.path.join(REPO, "OPTICS", "manual", "OPTICS_GUI_manual.txt")
 SAMPLE_MANUAL = os.path.join(REPO, "OPTICS", "samples", "manual_mlensp1", "mlensp1.dat")
 SAMPLE_COLUMN = os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2")
+SAMPLE_RTF = os.path.join(REPO, "OPTICS", "samples", "cal_cl1_ol2_rtf",
+                          "Cal(CL1,OL2).DAT")
+EXPECTED_RES = os.path.join(REPO, "OPTICS", "expected", "cal_cl1_ol2_rtf.res")
 
 failures: list[str] = []
 
@@ -200,6 +203,43 @@ def test_helpers(_tmp):
 
 
 # --------------------------------------------------------------------------
+# [4] golden .res from the original Optics.exe
+# --------------------------------------------------------------------------
+def test_res_parity(_tmp):
+    """Compare the port against the .res Optics.exe wrote for the same input.
+
+    ``Cal(CL1,OL2).DAT`` in samples/cal_cl1_ol2_rtf is a WordPad RTF document,
+    exactly like the file the user fed to the original.  The report it produced
+    is kept as expected/cal_cl1_ol2_rtf.res, so every number in it is a value
+    the C++ code can be checked against.
+    """
+    print("\n[4] res_parity -- golden .res written by Optics.exe")
+
+    import verify_res
+
+    ok, total, rows = verify_res.compare(SAMPLE_RTF, EXPECTED_RES, verbose=False)
+
+    check("reference .res parsed (%d quantities)" % total, total >= 20, str(total))
+    bad = [k for k, _, _, good in rows if not good]
+    detail = ""
+    if bad:
+        detail = "; ".join(
+            "%s: mine=%.4f res=%.4f" % (k, m, g)
+            for k, m, g, good in rows if not good)
+    check("all first-order quantities match the original .res", not bad, detail)
+
+    by_key = {k: (m, g) for k, m, g, _ in rows}
+    # A couple of highlighted values keep the failure message readable.
+    for key, label in (("ml1", "ML1 excitation"), ("ml2", "ML2 excitation"),
+                       ("mag", "magnification"), ("rot", "rotation angle")):
+        if key in by_key:
+            mine, gold = by_key[key]
+            print("        %-16s mine = %10.4f   res = %10.4f" % (label, mine, gold))
+
+    print("        matched %d / %d" % (ok, total))
+
+
+# --------------------------------------------------------------------------
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", "--only", default=None,
@@ -214,6 +254,7 @@ def main(argv):
         ("mlensp1", test_manual_mlensp1),
         ("column", test_column_meshes),
         ("helpers", test_helpers),
+        ("res", test_res_parity),
     ]
 
     with tempfile.TemporaryDirectory() as tmp:
