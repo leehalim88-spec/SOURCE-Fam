@@ -1,0 +1,2296 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Mesh editor for the OPTICS first-order FEM ``.dat`` files.
+
+The column solver (:mod:`optics_trace`) reads one ``.dat`` mesh per lens
+(``CL1.dat``, ``OL2.dat`` ...).  Those files are plain text and the original
+2005 program expected the user to edit them in Notepad, which is painful:
+the file is a pair of *coarse* node tables (z along the axis, r across it)
+plus component rectangles written in *node index* space::
+
+    line 0      title
+    line 1      pot_output   symmetry
+    line 2      separator ("\\t " in the shipped files)
+    line 3      z mesh-line ref numbers   (1, 11, 21, ... 737)
+    line 4..N   one row per r mesh line:  index + z value of every z line
+    (blank)
+    line ..     r mesh-line ref numbers   (same list as line 3)
+    line ..     one row per r mesh line:  index + r value of every z line
+    (blank)
+    block 1     polepiece components:  ja jb ia ib par
+    (blank)
+    block 2     coil components (Lens Circuit):  ja jb ia ib par
+    (blank)
+    optional    boundary potentials (Lens Polepiece) -- kept verbatim
+
+This module gives that file a real editor:
+
+* the coarse mesh is drawn to scale and every node can be **dragged with the
+  mouse** (x -> z, y -> r, Shift locks the dominant axis),
+* the z/r values can also be typed into a **spreadsheet**,
+* rows and columns (mesh lines) can be split and removed,
+* components (polepiece / coil rectangles) can be retyped,
+* saving writes the file back **without touching anything that was not
+  edited**, so an unmodified load/save cycle is byte identical.
+
+``MeshDoc`` is pure Python (no Qt) so the format work can be tested
+head-less::
+
+    python optics_meshedit.py --check      CL1.dat     # structure + validity
+    python optics_meshedit.py --roundtrip  CL1.dat     # parse -> write, md5
+    python optics_meshedit.py --tables     CL1.dat     # dump the coarse grid
+    python optics_meshedit.py CL1.dat                  # open the editor
+
+Command line::
+
+    python optics_meshedit.py [file.dat]
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import sys
+import tempfile
+
+__all__ = [
+    "split_tokens", "fmt_num", "Row", "Section", "MeshDoc",
+    "parse_mesh_file", "decode_input", "TEMPLATES",
+    "MeshCanvas", "MeshEditorWindow", "main",
+]
+
+WS = " \t"
+
+# Coordinates written back by the editor keep two decimals, exactly like the
+# 2005 program wrote them (`%7.2f`), so an edited file stays in the same format.
+EDIT_DECIMALS = 2
+
+
+# ---------------------------------------------------------------------------
+# small text helpers
+# ---------------------------------------------------------------------------
+def split_tokens(s):
+    """``(start, end, text)`` of every whitespace separated token of ``s``."""
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        if s[i] in WS:
+            i += 1
+            continue
+        j = i
+        while j < n and s[j] not in WS:
+            j += 1
+        out.append((i, j, s[i:j]))
+        i = j
+    return out
+
+
+def fmt_num(v, nd=2):
+    """Format a coordinate/coupling value the way the shipped files do."""
+    v = float(v)
+    if v != v or v in (float("inf"), float("-inf")):
+        raise ValueError("not a finite number")
+    if abs(v) >= 1.0e5:
+        return "%.4e" % v
+    s = ("%." + str(nd) + "f") % v
+    if s.startswith("-0") and float(s) == 0.0:
+        s = s[1:]
+    return s
+
+
+def _layout(tokens, ends):
+    """Right-align ``tokens`` so that each one ends at its original column.
+
+    ``ends`` holds the exclusive end column of every token of the *original*
+    line, which is what reproduces the shipped files exactly (the first value
+    of a z row is 9 characters wide, the rest 7 -- that is how the 2005 writer
+    emitted them).  A token that no longer fits simply pushes the rest of the
+    line to the right instead of overwriting it.
+    """
+    out = []
+    pos = 0
+    for k, tok in enumerate(tokens):
+        if k < len(ends):
+            end = ends[k]
+        else:
+            end = pos + 1 + len(tok)
+        start = end - len(tok)
+        if start < pos:
+            start = pos + 1
+        out.append(" " * (start - pos))
+        out.append(tok)
+        pos = start + len(tok)
+    return "".join(out)
+
+
+def decode_input(raw):
+    """Decode like ``RichEdit1->Lines`` does: utf-8, cp949, then latin-1."""
+    for enc in ("utf-8", "cp949", "latin-1"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1"), "latin-1"       # pragma: no cover
+
+
+# ---------------------------------------------------------------------------
+# one physical line of the file
+# ---------------------------------------------------------------------------
+class Row:
+    """A whitespace tokenised line that remembers where its tokens sat.
+
+    ``cells[0]`` is the row/node index for a table row, the z-line number for
+    a header, and ``ja`` for a component row.  ``text()`` returns the original
+    line verbatim while nothing changed, so an untouched file round-trips
+    byte for byte.
+    """
+
+    __slots__ = ("cells", "ends", "orig", "dirty")
+
+    def __init__(self, text=""):
+        self.cells = []
+        self.ends = []
+        for _a, b, t in split_tokens(text):
+            self.cells.append(t)
+            self.ends.append(b)
+        self.orig = text
+        self.dirty = False
+
+    # -- text --------------------------------------------------------------
+    def text(self):
+        if not self.dirty:
+            return self.orig
+        return _layout(self.cells, self.ends)
+
+    def set(self, k, txt):
+        txt = str(txt)
+        if 0 <= k < len(self.cells):
+            if self.cells[k] == txt:
+                return
+            self.cells[k] = txt
+        else:
+            while len(self.cells) <= k:
+                last = self.ends[-1] if self.ends else 0
+                self.cells.append("")
+                self.ends.append(last + 7)
+            self.cells[k] = txt
+        self.dirty = True
+
+    def insert(self, k, txt, width=7):
+        txt = str(txt)
+        if k > 0 and k - 1 < len(self.ends):
+            end = self.ends[k - 1] + width
+        elif self.ends:
+            end = self.ends[0] + width
+        else:
+            end = width
+        self.cells.insert(k, txt)
+        self.ends.insert(k, end)
+        self.dirty = True
+
+    def remove(self, k):
+        if 0 <= k < len(self.cells):
+            del self.cells[k]
+            if k < len(self.ends):
+                del self.ends[k]
+            self.dirty = True
+
+    # -- numbers -----------------------------------------------------------
+    def value(self, k, default=0.0):
+        try:
+            return float(self.cells[k])
+        except (IndexError, ValueError):
+            return default
+
+    def as_int(self, k, default=0):
+        try:
+            return int(float(self.cells[k]))
+        except (IndexError, ValueError):
+            return default
+
+    def __len__(self):
+        return len(self.cells)
+
+    def __repr__(self):
+        return "<Row %r>" % (self.cells,)
+
+
+class Section:
+    """One component block (polepiece, coil, electrode ...)."""
+
+    __slots__ = ("rows", "name")
+
+    def __init__(self, texts=None, name="components"):
+        self.rows = [Row(t) for t in (texts or [])]
+        self.name = name
+
+    def text(self):
+        return [r.text() for r in self.rows]
+
+    def __repr__(self):
+        return "<Section %s %d rows>" % (self.name, len(self.rows))
+
+
+# ---------------------------------------------------------------------------
+# the document
+# ---------------------------------------------------------------------------
+class MeshDoc:
+    """A parsed OPTICS mesh ``.dat``: coarse grid + components, editable."""
+
+    def __init__(self):
+        self.path = None
+        self.encoding = "utf-8"
+        self.newline = "\r\n"
+        self.trailing_nl = False
+        self.head = []            # 3 verbatim preamble lines
+        self.z_head = Row()
+        self.z_rows = []
+        self.r_head = Row()
+        self.r_rows = []
+        self.gap_a = ""           # blank line between the two tables
+        self.gap_b = ""           # blank line before the components
+        # Everything after the r table, verbatim: ("raw", text) for blank or
+        # free-form lines and ("row", Row, Section) for component rows.  This
+        # keeps every blank line and trailing space exactly as it was, so an
+        # unedited load/save cycle is byte identical.
+        self.post = []
+        self.sections = []
+        self.notes = []
+        self.dirty = False
+
+    # -- read --------------------------------------------------------------
+    @classmethod
+    def load(cls, path):
+        doc = cls()
+        doc.path = path
+        raw = open(path, "rb").read()
+        text, enc = decode_input(raw)
+        doc.encoding = enc
+        nl = "\r\n" if "\r\n" in text else "\n"
+        doc.newline = nl
+        doc.trailing_nl = text.endswith(nl)
+        lines = text.split(nl)
+        if doc.trailing_nl and lines and lines[-1] == "":
+            lines.pop()
+        doc.parse(lines)
+        return doc
+
+    def parse(self, lines):
+        """Split the lines into preamble / z table / r table / sections."""
+        if len(lines) < 8:
+            raise ValueError("file is too short to be a mesh (only %d lines)"
+                             % len(lines))
+        self.head = list(lines[:3])
+        if not self.head[0].strip():
+            raise ValueError("line 1 (title) is empty")
+
+        i = 3
+        self.z_head = Row(lines[i])
+        if len(self.z_head) < 2:
+            raise ValueError("z mesh ref line has no columns")
+        i += 1
+        zrows = []
+        while i < len(lines) and lines[i].strip():
+            zrows.append(Row(lines[i]))
+            i += 1
+        if not zrows:
+            raise ValueError("z table has no rows")
+        self.z_rows = zrows
+        self.gap_a = lines[i] if i < len(lines) else ""
+        i += 1
+
+        if i >= len(lines):
+            raise ValueError("r table is missing")
+        self.r_head = Row(lines[i])
+        i += 1
+        rrows = []
+        while i < len(lines) and lines[i].strip():
+            rrows.append(Row(lines[i]))
+            i += 1
+        if not rrows:
+            raise ValueError("r table has no rows")
+        self.r_rows = rrows
+        self.gap_b = lines[i] if i < len(lines) else ""
+        i += 1
+
+        # ---- component blocks / trailing text ---------------------------
+        # Everything from here on is kept verbatim: blank lines keep their
+        # spaces and free-form lines (boundary potentials) keep their text, so
+        # a load/save cycle without edits is byte identical to the original.
+        self.sections = []
+        self.post = []
+        sec = None
+        tail_started = False
+        for ln in lines[i:]:
+            if not ln.strip():
+                sec = None
+                self.post.append(("raw", ln))
+                continue
+            if not tail_started and len(split_tokens(ln)) == 5:
+                if sec is None:
+                    sec = Section([], "block %d" % (len(self.sections) + 1))
+                    self.sections.append(sec)
+                row = Row(ln)
+                sec.rows.append(row)
+                self.post.append(("row", row, sec))
+            else:
+                tail_started = True
+                sec = None
+                self.post.append(("raw", ln))
+
+        self._check_shape()
+        self.dirty = False
+        return self
+
+    def _check_shape(self):
+        """Every row must carry one index plus one value per z line."""
+        n = len(self.z_head)
+        for label, rows in (("z", self.z_rows), ("r", self.r_rows)):
+            for k, row in enumerate(rows):
+                if len(row) != n + 1:
+                    self.notes.append(
+                        "%s table row %d has %d values, expected %d"
+                        % (label, k + 1, len(row) - 1, n))
+        if len(self.z_rows) != len(self.r_rows):
+            self.notes.append("z table has %d rows but r table has %d"
+                              % (len(self.z_rows), len(self.r_rows)))
+
+    # -- shape -------------------------------------------------------------
+    @property
+    def n_cols(self):
+        return len(self.z_head)
+
+    @property
+    def n_rows(self):
+        return len(self.z_rows)
+
+    def col_index(self, j):
+        return self.z_head.as_int(j)
+
+    def row_index(self, i):
+        return self.z_rows[i].as_int(0)
+
+    def z(self, i, j):
+        return self.z_rows[i].value(j + 1)
+
+    def r(self, i, j):
+        return self.r_rows[i].value(j + 1)
+
+    def node(self, i, j):
+        return (self.z(i, j), self.r(i, j))
+
+    def bbox(self):
+        zs = [self.z(i, j) for i in range(self.n_rows)
+              for j in range(self.n_cols)]
+        rs = [self.r(i, j) for i in range(self.n_rows)
+              for j in range(self.n_cols)]
+        if not zs:
+            return (0.0, 1.0, 0.0, 1.0)
+        return (min(zs), max(zs), min(rs), max(rs))
+
+    # -- edit --------------------------------------------------------------
+    def set_z(self, i, j, v):
+        self.z_rows[i].set(j + 1, fmt_num(v, EDIT_DECIMALS))
+        self.dirty = True
+
+    def set_r(self, i, j, v):
+        self.r_rows[i].set(j + 1, fmt_num(v, EDIT_DECIMALS))
+        self.dirty = True
+
+    def set_row_index(self, i, v):
+        """Rename the node number of r line *i* (both tables share it)."""
+        txt = "%d" % int(v)
+        self.z_rows[i].set(0, txt)
+        self.r_rows[i].set(0, txt)
+        self.dirty = True
+
+    def set_col_index(self, j, v):
+        """Rename the node number of z line *j* (both tables share it)."""
+        txt = "%d" % int(v)
+        self.z_head.set(j, txt)
+        self.r_head.set(j, txt)
+        self.dirty = True
+
+    def set_node(self, i, j, z, r):
+        self.set_z(i, j, z)
+        self.set_r(i, j, r)
+
+    def set_title(self, text):
+        self.head[0] = text
+        self.dirty = True
+
+    def set_flags(self, pot_output=None, symmetry=None):
+        toks = self.head[1]
+        cells = toks.split()
+        a = cells[0] if len(cells) > 0 else "0"
+        b = cells[1] if len(cells) > 1 else "0"
+        if pot_output is not None:
+            a = "%d" % int(pot_output)
+        if symmetry is not None:
+            b = "%d" % int(symmetry)
+        self.head[1] = "%6s %6s" % (a, b)
+        self.dirty = True
+
+    def title(self):
+        return self.head[0] if self.head else ""
+
+    def flags(self):
+        cells = self.head[1].split()
+        pot = int(float(cells[0])) if len(cells) > 0 else 0
+        sym = int(float(cells[1])) if len(cells) > 1 else 0
+        return pot, sym
+
+    # -- structural edits --------------------------------------------------
+    def split_row(self, i1, i2=None):
+        """Insert a mesh line between two existing ones (midpoint rule).
+
+        The new node index is ``(a+b)//2`` and its z/r values are the average
+        of its neighbours, exactly what SOURCEGUI2's mesh editor does.
+        """
+        if i2 is None:
+            i2 = i1 + 1
+        if not (0 <= i1 < i2 < self.n_rows):
+            return None, "행 범위가 잘못되었습니다"
+        a, b = self.row_index(i1), self.row_index(i2)
+        new = (a + b) // 2
+        if new <= a or new >= b:
+            return None, ("두 행의 노드 번호가 %d, %d 라서 사이에 정수를 넣을 수 "
+                          "없습니다 (간격 2 이상 필요)" % (a, b))
+        zr = Row()
+        zr.cells = [str(new)] + [fmt_num(0.5 * (self.z(i1, j) + self.z(i2, j)))
+                                 for j in range(self.n_cols)]
+        zr.ends = list(self.z_rows[i1].ends)[:len(zr.cells)]
+        while len(zr.ends) < len(zr.cells):
+            zr.ends.append(zr.ends[-1] + 7)
+        zr.dirty = True
+        rr = Row()
+        rr.cells = [str(new)] + [fmt_num(0.5 * (self.r(i1, j) + self.r(i2, j)))
+                                 for j in range(self.n_cols)]
+        rr.ends = list(self.r_rows[i1].ends)[:len(rr.cells)]
+        while len(rr.ends) < len(rr.cells):
+            rr.ends.append(rr.ends[-1] + 7)
+        rr.dirty = True
+        self.z_rows.insert(i2, zr)
+        self.r_rows.insert(i2, rr)
+        self.dirty = True
+        return i2, "행 추가: 노드 %d" % new
+
+    def split_col(self, j1, j2=None):
+        """Insert a mesh line between two z lines (midpoint rule)."""
+        if j2 is None:
+            j2 = j1 + 1
+        if not (0 <= j1 < j2 < self.n_cols):
+            return None, "열 범위가 잘못되었습니다"
+        a, b = self.col_index(j1), self.col_index(j2)
+        new = (a + b) // 2
+        if new <= a or new >= b:
+            return None, ("두 열의 노드 번호가 %d, %d 라서 사이에 정수를 넣을 수 "
+                          "없습니다 (간격 2 이상 필요)" % (a, b))
+        self.z_head.insert(j2, str(new), 7)
+        self.r_head.insert(j2, str(new), 7)
+        for i in range(self.n_rows):
+            v = 0.5 * (self.z(i, j1) + self.z(i, j2))
+            self.z_rows[i].insert(j2 + 1, fmt_num(v), 7)
+            w = 0.5 * (self.r(i, j1) + self.r(i, j2))
+            self.r_rows[i].insert(j2 + 1, fmt_num(w), 7)
+        self.dirty = True
+        return j2, "열 추가: 노드 %d" % new
+
+    def best_gap_col(self, j):
+        """Nearest column pair around *j* whose node numbers leave room to split.
+
+        Shipped meshes use consecutive node numbers (``21`` then ``22``), so the
+        pair directly under the cursor often cannot be halved.  Rather than
+        refusing, walk outwards and report the closest pair with ``b - a >= 2``.
+        """
+        for d in range(0, self.n_cols):
+            for k in (j - d, j + d + 1):
+                if 0 <= k < self.n_cols - 1:
+                    if self.col_index(k + 1) - self.col_index(k) >= 2:
+                        return k
+        return None
+
+    def best_gap_row(self, i):
+        for d in range(0, self.n_rows):
+            for k in (i - d, i + d + 1):
+                if 0 <= k < self.n_rows - 1:
+                    if self.row_index(k + 1) - self.row_index(k) >= 2:
+                        return k
+        return None
+
+    def remove_row(self, i):
+        if self.n_rows <= 3:
+            return False, "행이 3개 이하이면 삭제할 수 없습니다"
+        if not (0 <= i < self.n_rows):
+            return False, "행 범위 오류"
+        idx = self.row_index(i)
+        del self.z_rows[i]
+        del self.r_rows[i]
+        self._retarget_components(row_idx=idx)
+        self.dirty = True
+        return True, "행 삭제: 노드 %d" % idx
+
+    def remove_col(self, j):
+        if self.n_cols <= 3:
+            return False, "열이 3개 이하이면 삭제할 수 없습니다"
+        if not (0 <= j < self.n_cols):
+            return False, "열 범위 오류"
+        idx = self.col_index(j)
+        self.z_head.remove(j)
+        self.r_head.remove(j)
+        for i in range(self.n_rows):
+            self.z_rows[i].remove(j + 1)
+            self.r_rows[i].remove(j + 1)
+        self._retarget_components(col_idx=idx)
+        self.dirty = True
+        return True, "열 삭제: 노드 %d" % idx
+
+    def _retarget_components(self, col_idx=None, row_idx=None):
+        for sec in self.sections:
+            for row in sec.rows:
+                for k in (0, 1):
+                    if col_idx is not None and row.as_int(k, -1) == col_idx:
+                        row.set(k, "1" if col_idx == 0 else col_idx - 1)
+                        self.notes.append(
+                            "구성요소 참조 %d 가 삭제되어 %s 로 바꿨습니다"
+                            % (col_idx, row.cells[k]))
+                for k in (2, 3):
+                    if row_idx is not None and row.as_int(k, -1) == row_idx:
+                        row.set(k, "1" if row_idx == 0 else row_idx - 1)
+                        self.notes.append(
+                            "구성요소 참조 %d 가 삭제되어 %s 로 바꿨습니다"
+                            % (row_idx, row.cells[k]))
+
+    # -- validation --------------------------------------------------------
+    def validate(self):
+        """Physical sanity: z increases along a row, r is monotonic down a column."""
+        msgs = []
+        n, m = self.n_rows, self.n_cols
+        if len(self.r_head) != len(self.z_head):
+            msgs.append("z/r 표의 열 개수가 다릅니다")
+        for i in range(n):
+            zs = [self.z(i, j) for j in range(m)]
+            for j in range(m - 1):
+                if zs[j] >= zs[j + 1]:
+                    msgs.append("행 %d (i=%d): z 값이 증가하지 않습니다 "
+                                "(%.3f -> %.3f)" % (i + 1, self.row_index(i),
+                                                    zs[j], zs[j + 1]))
+                    break
+        for j in range(m):
+            rs = [self.r(i, j) for i in range(n)]
+            up = all(rs[i] < rs[i + 1] for i in range(n - 1))
+            dn = all(rs[i] > rs[i + 1] for i in range(n - 1))
+            if not (up or dn):
+                msgs.append("열 %d (j=%d): r 값이 단조롭지 않습니다"
+                            % (j + 1, self.col_index(j)))
+            if any(v < 0.0 for v in rs):
+                msgs.append("열 %d: 음수 r 값이 있습니다" % (j + 1))
+        for k in range(1, n):
+            if self.row_index(k) <= self.row_index(k - 1):
+                msgs.append("행 노드 번호가 증가하지 않습니다 (%d -> %d)"
+                            % (self.row_index(k - 1), self.row_index(k)))
+                break
+        for k in range(1, m):
+            if self.col_index(k) <= self.col_index(k - 1):
+                msgs.append("열 노드 번호가 증가하지 않습니다 (%d -> %d)"
+                            % (self.col_index(k - 1), self.col_index(k)))
+                break
+        # component refs must live inside the grid
+        last_c, last_r = self.col_index(m - 1), self.row_index(n - 1)
+        for si, sec in enumerate(self.sections, 1):
+            for row in sec.rows:
+                ja, jb = row.as_int(0), row.as_int(1)
+                ia, ib = row.as_int(2), row.as_int(3)
+                if not (1 <= ja <= jb <= last_c):
+                    msgs.append("블록 %d: 가로 참조 %d..%d 가 격자 1..%d 를 벗어납니다"
+                                % (si, ja, jb, last_c))
+                if not (1 <= ia <= ib <= last_r):
+                    msgs.append("블록 %d: 세로 참조 %d..%d 가 격자 1..%d 를 벗어납니다"
+                                % (si, ia, ib, last_r))
+        return msgs
+
+    def summary(self):
+        pot, sym = self.flags()
+        z0, z1, r0, r1 = self.bbox()
+        out = [
+            "title      : %s" % self.title().strip(),
+            "type       : pot_output=%d  symmetry=%d" % (pot, sym),
+            "z lines    : %d   (%d .. %d)" % (self.n_cols, self.col_index(0),
+                                              self.col_index(self.n_cols - 1)),
+            "r lines    : %d   (%d .. %d)" % (self.n_rows, self.row_index(0),
+                                              self.row_index(self.n_rows - 1)),
+            "z range    : %.3f .. %.3f mm" % (z0, z1),
+            "r range    : %.3f .. %.3f mm" % (r0, r1),
+            "components : %d block(s), %d row(s)"
+            % (len(self.sections), sum(len(s.rows) for s in self.sections)),
+            "tail lines : %d" % sum(1 for e in self.post if e[0] == "raw"
+                                    and e[1].strip()),
+            "newline    : %r   encoding=%s" % (self.newline, self.encoding),
+        ]
+        return out
+
+    # -- write -------------------------------------------------------------
+    def to_text(self):
+        out = list(self.head)
+        out.append(self.z_head.text())
+        for row in self.z_rows:
+            out.append(row.text())
+        out.append(self.gap_a)
+        out.append(self.r_head.text())
+        for row in self.r_rows:
+            out.append(row.text())
+        out.append(self.gap_b)
+        for entry in self.post:
+            if entry[0] == "raw":
+                out.append(entry[1])
+            else:
+                out.append(entry[1].text())
+        text = self.newline.join(out)
+        if self.trailing_nl:
+            text += self.newline
+        return text
+
+    def save(self, path=None):
+        path = path or self.path
+        if not path:
+            raise ValueError("no path")
+        data = self.to_text()
+        try:
+            blob = data.encode(self.encoding)
+        except (UnicodeEncodeError, LookupError):
+            blob = data.encode("utf-8")
+        with open(path, "wb") as fp:
+            fp.write(blob)
+        self.path = path
+        self.dirty = False
+        return path
+
+    def md5(self):
+        return hashlib.md5(self.to_text().encode(self.encoding,
+                                                 errors="replace")).hexdigest()
+
+    # -- undo support ------------------------------------------------------
+    def snapshot(self):
+        return self.to_text()
+
+    def restore(self, text):
+        nl = self.newline
+        lines = text.split(nl)
+        if self.trailing_nl and lines and lines[-1] == "":
+            lines.pop()
+        keep = (self.path, self.encoding, self.newline, self.trailing_nl)
+        self.parse(lines)
+        self.path, self.encoding, self.newline, self.trailing_nl = keep
+        return self
+
+
+def parse_mesh_file(path):
+    """Convenience wrapper: ``MeshDoc.load(path)``."""
+    return MeshDoc.load(path)
+
+
+
+# ---------------------------------------------------------------------------
+# new-file templates (start a CL/OL mesh from scratch)
+# ---------------------------------------------------------------------------
+def build_text(zlines, rlines, zvals, rvals, comps, title,
+               pot_output=1, symmetry=0):
+    """Assemble a ``.dat`` body from plain lists (all values in millimetres).
+
+    ``zlines``/``rlines`` are the coarse mesh-line node numbers, ``zvals`` and
+    ``rvals`` are ``[row][col]`` grids of the same size, and ``comps`` is a
+    list of blocks, each a list of ``(ja, jb, ia, ib, par)`` tuples.
+    """
+    n_c = len(zlines)
+    head = "".join("%7d" % v for v in zlines)
+    out = [title, "%6d%6d" % (pot_output, symmetry), "\t ", " " + head]
+    for i, ridx in enumerate(rlines):
+        cells = ["%5d" % ridx]
+        cells += ["%7.2f" % zvals[i][k] for k in range(n_c)]
+        out.append("".join(cells))
+    out.append("")
+    out.append(" " + head)
+    for i, ridx in enumerate(rlines):
+        cells = ["%5d" % ridx]
+        cells += ["%7.2f" % rvals[i][k] for k in range(n_c)]
+        out.append("".join(cells))
+    out.append("")
+    for block in comps:
+        for c in block:
+            out.append("%11d%11d%11d%11d%11s"
+                       % (c[0], c[1], c[2], c[3], ("%g" % c[4])))
+        out.append("")
+    return "\r\n".join(out)
+
+
+def template_polepiece(z0=-60.0, z1=60.0, r_max=40.0):
+    """A straight-bore magnetic polepiece: 8 z lines x 5 r lines."""
+    zl = [1, 11, 21, 31, 41, 51, 61, 71]
+    rl = [1, 11, 21, 31, 41]
+    zc = [z0 + (z1 - z0) * k / (len(zl) - 1.0) for k in range(len(zl))]
+    # the bore steps in towards the axis, giving the polepiece its shape
+    rc = [r_max, 0.55 * r_max, 0.30 * r_max, 0.18 * r_max, 0.0]
+    zvals = [list(zc) for _ in rl]
+    rvals = [[rc[i]] * len(zl) for i in range(len(rl))]
+    comps = [[(1, zl[-1], rl[1], rl[-1], 1000)]]
+    return build_text(zl, rl, zvals, rvals, comps,
+                      "   MAGNETIC POLE PIECE REGION (ASYMMETRIC LENS)")
+
+
+def template_lens_circuit(z0=-60.0, z1=60.0, r_max=40.0):
+    """Polepiece + coil, i.e. the ``Lens Circuit`` mesh the column uses."""
+    zl = [1, 11, 21, 31, 41, 51, 61, 71, 81, 91]
+    rl = [1, 11, 21, 31, 41, 51, 61]
+    zc = [z0 + (z1 - z0) * k / (len(zl) - 1.0) for k in range(len(zl))]
+    rc = [r_max, 0.80 * r_max, 0.62 * r_max, 0.45 * r_max,
+          0.30 * r_max, 0.16 * r_max, 0.0]
+    zvals = [list(zc) for _ in rl]
+    rvals = [[rc[i]] * len(zl) for i in range(len(rl))]
+    comps = [
+        [(1, zl[-1], rl[4], rl[-1], 1000)],       # polepiece
+        [(1, zl[-1], rl[2], rl[4], 1000000)],     # coil
+    ]
+    return build_text(zl, rl, zvals, rvals, comps,
+                      "   MAGNETIC POLE PIECE / COIL REGION (LENS CIRCUIT)")
+
+
+TEMPLATES = {
+    "polepiece": ("Lens Polepiece  (8x5, 자기 렌즈)", template_polepiece),
+    "circuit": ("Lens Circuit  (10x7, 자기 렌즈 + 코일)", template_lens_circuit),
+}
+
+
+# ---------------------------------------------------------------------------
+# Qt editor
+# ---------------------------------------------------------------------------
+# PyQt6 is optional: the format helpers above (and the --check / --roundtrip /
+# --tables switches) work on a head-less machine.
+_QT_AVAILABLE = True
+_QT_IMPORT_ERROR = None
+try:
+    from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+    from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QPainter, QPen,
+                             QPolygonF)
+    from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog,
+                                 QDialogButtonBox, QDoubleSpinBox,
+                                 QFileDialog, QFormLayout, QGroupBox,
+                                 QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                                 QMainWindow, QMessageBox, QPlainTextEdit,
+                                 QPushButton, QSpinBox, QSplitter,
+                                 QTableWidget, QTableWidgetItem, QTabWidget,
+                                 QToolBar, QVBoxLayout, QWidget)
+except Exception as _exc:                          # pragma: no cover
+    _QT_AVAILABLE = False
+    _QT_IMPORT_ERROR = _exc
+
+
+if _QT_AVAILABLE:
+
+    DRAG_MODES = (
+        ("auto", "자동: 가로=z선, 세로=r선"),
+        ("line", "선 단위(열/행 전체)"),
+        ("node", "노드 하나만 (Shift=축 고정)"),
+    )
+
+    PAL = {
+        "bg": "#ffffff",
+        "grid": "#b9c3d0",
+        "grid_hi": "#6f7f96",
+        "node": "#2b4c7e",
+        "sel": "#d97706",
+        "comp": "#e8eef7",
+        "comp_edge": "#94a3b8",
+        "axis": "#94a3b8",
+        "text": "#1f2937",
+        "dim": "#6b7280",
+    }
+
+    class MeshCanvas(QWidget):
+        """Scaled drawing of a :class:`MeshDoc` whose nodes can be dragged.
+
+        Left drag moves a node / a whole z line / a whole r line depending on
+        ``drag_mode``; the wheel zooms, middle or right drag pans, and a click
+        selects a node so its exact numbers can be typed on the right.
+        """
+
+        nodeSelected = pyqtSignal(int, int)
+        nodesChanged = pyqtSignal()
+        dragStarted = pyqtSignal()
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setMinimumSize(520, 420)
+            self.setMouseTracking(True)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self.doc = None
+            self.drag_mode = "auto"
+            self.show_labels = True
+            self.show_nodes = True
+            self.equal_scale = True
+            self.sel = (0, 0)
+            self.zoom = 1.0
+            self.center = None          # (z, r) at the widget centre
+            self._drag = None           # (i, j, z0, r0, px, py)
+            self._pan = None            # (px, py, center)
+            self._hover = None
+
+        # -- model ---------------------------------------------------------
+        def set_doc(self, doc):
+            self.doc = doc
+            self.sel = (0, 0)
+            self.zoom = 1.0
+            self.center = None
+            self.update()
+
+        def fit(self):
+            self.zoom = 1.0
+            self.center = None
+            self.update()
+
+        def set_drag_mode(self, mode):
+            self.drag_mode = mode
+
+        # -- geometry ------------------------------------------------------
+        def _margin(self):
+            return 58.0, 26.0, 18.0, 40.0        # left, top, right, bottom
+
+        def _plot_rect(self):
+            mL, mT, mR, mB = self._margin()
+            return QRectF(mL, mT,
+                          max(40.0, self.width() - mL - mR),
+                          max(40.0, self.height() - mT - mB))
+
+        def _bbox(self):
+            d = self.doc
+            z0, z1, r0, r1 = d.bbox()
+            if z1 - z0 < 1.0e-6:
+                z1 = z0 + 1.0
+            if r1 - r0 < 1.0e-6:
+                r1 = r0 + 1.0
+            return z0, z1, r0, r1
+
+        def _scale(self):
+            box = self._plot_rect()
+            z0, z1, r0, r1 = self._bbox()
+            sx = box.width() / (z1 - z0)
+            sy = box.height() / (r1 - r0)
+            if self.equal_scale:
+                s = min(sx, sy)
+                sx = sy = s
+            return sx * self.zoom, sy * self.zoom, box, (z0, z1, r0, r1)
+
+        def _center_point(self):
+            if self.center is not None:
+                return self.center
+            z0, z1, r0, r1 = self._bbox()
+            return (0.5 * (z0 + z1), 0.5 * (r0 + r1))
+
+        def to_px(self, z, r):
+            sx, sy, box, _ = self._scale()
+            cz, cr = self._center_point()
+            return QPointF(box.center().x() + (z - cz) * sx,
+                           box.center().y() - (r - cr) * sy)
+
+        def to_data(self, px, py):
+            sx, sy, box, _ = self._scale()
+            cz, cr = self._center_point()
+            return (cz + (px - box.center().x()) / sx,
+                    cr - (py - box.center().y()) / sy)
+
+        def _node_at(self, px, py, tol=9.0):
+            if not self.doc:
+                return None
+            best, bd = None, tol * tol
+            for i in range(self.doc.n_rows):
+                for j in range(self.doc.n_cols):
+                    z, r = self.doc.node(i, j)
+                    p = self.to_px(z, r)
+                    d = (p.x() - px) ** 2 + (p.y() - py) ** 2
+                    if d <= bd:
+                        bd, best = d, (i, j)
+            return best
+
+        # -- mouse ---------------------------------------------------------
+        def mousePressEvent(self, ev):
+            if self.doc is None:
+                return
+            px, py = ev.position().x(), ev.position().y()
+            btn = ev.button()
+            if btn in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+                self._pan = (px, py, list(self._center_point()))
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                return
+            if btn != Qt.MouseButton.LeftButton:
+                return
+            hit = self._node_at(px, py)
+            if hit is None:
+                return
+            i, j = hit
+            self.sel = hit
+            self.nodeSelected.emit(i, j)
+            z0, r0 = self.doc.node(i, j)
+            self._drag = (i, j, z0, r0, px, py)
+            self.dragStarted.emit()
+            self.update()
+
+        def mouseMoveEvent(self, ev):
+            px, py = ev.position().x(), ev.position().y()
+            if self._pan is not None:
+                ox, oy, c0 = self._pan
+                sx, sy, box, _ = self._scale()
+                self.center = (c0[0] - (px - ox) / sx, c0[1] + (py - oy) / sy)
+                self.update()
+                return
+            if self._drag is None:
+                if self.doc is not None:
+                    hit = self._node_at(px, py)
+                    if hit != self._hover:
+                        self._hover = hit
+                        self.update()
+                return
+            i, j, z0, r0, x0, y0 = self._drag
+            sx, sy, box, _ = self._scale()
+            dz = (px - x0) / sx
+            dr = -(py - y0) / sy
+            mods = QApplication.keyboardModifiers()
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+            mode = self.drag_mode
+            if mode == "auto":
+                # a mesh line is what the physics needs: horizontal drag moves
+                # the z line (all rows at this column), vertical the r line.
+                if abs(dz) * sx >= abs(dr) * sy:
+                    self._set_zline(j, z0, dz)
+                else:
+                    self._set_rline(i, r0, dr)
+            elif mode == "line":
+                self._set_zline(j, z0, dz)
+                self._set_rline(i, r0, dr)
+            else:
+                if shift:
+                    if abs(dz) >= abs(dr):
+                        dr = 0.0
+                    else:
+                        dz = 0.0
+                self.doc.set_node(i, j, z0 + dz, r0 + dr)
+            self.nodesChanged.emit()
+            self.update()
+
+        def _set_zline(self, j, z0, dz):
+            """Shift z line *j* as a whole (every row keeps its own z)."""
+            d = self.doc
+            base = [d.z(i, j) for i in range(d.n_rows)]
+            for i in range(d.n_rows):
+                d.set_z(i, j, base[i] + dz)
+
+        def _set_rline(self, i, r0, dr):
+            """Shift r line *i* as a whole (every column keeps its own r)."""
+            d = self.doc
+            base = [d.r(i, j) for j in range(d.n_cols)]
+            for j in range(d.n_cols):
+                d.set_r(i, j, base[j] + dr)
+
+        def mouseReleaseEvent(self, ev):
+            if self._pan is not None:
+                self._pan = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                return
+            if self._drag is not None:
+                self._drag = None
+                self.nodesChanged.emit()
+
+        def wheelEvent(self, ev):
+            delta = ev.angleDelta().y()
+            if not delta:
+                return
+            before = self.to_data(ev.position().x(), ev.position().y())
+            self.zoom *= 1.15 if delta > 0 else 1.0 / 1.15
+            self.zoom = max(0.05, min(60.0, self.zoom))
+            after = self.to_data(ev.position().x(), ev.position().y())
+            c = self._center_point()
+            self.center = (c[0] + (before[0] - after[0]),
+                           c[1] + (before[1] - after[1]))
+            self.update()
+
+        def keyPressEvent(self, ev):
+            if self.doc is None:
+                return
+            i, j = self.sel
+            step = 0.1
+            mods = QApplication.keyboardModifiers()
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                step = 1.0
+            dz = dr = 0.0
+            k = ev.key()
+            if k == Qt.Key.Key_Left:
+                dz = -step
+            elif k == Qt.Key.Key_Right:
+                dz = step
+            elif k == Qt.Key.Key_Up:
+                dr = step
+            elif k == Qt.Key.Key_Down:
+                dr = -step
+            else:
+                super().keyPressEvent(ev)
+                return
+            self.dragStarted.emit()
+            if self.drag_mode == "node":
+                z, r = self.doc.node(i, j)
+                self.doc.set_node(i, j, z + dz, r + dr)
+            else:
+                if dz:
+                    self._set_zline(j, 0.0, dz)
+                if dr:
+                    self._set_rline(i, 0.0, dr)
+            self.nodesChanged.emit()
+            self.update()
+
+        # -- painting ------------------------------------------------------
+        def paintEvent(self, ev):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(self.rect(), QColor(PAL["bg"]))
+            if self.doc is None:
+                p.setPen(QColor(PAL["dim"]))
+                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                           "메쉬 .dat 파일을 열거나 새로 만드세요")
+                p.end()
+                return
+
+            d = self.doc
+            box = self._plot_rect()
+            sx, sy, _b, bounds = self._scale()
+            z0, z1, r0, r1 = bounds
+
+            base = QFont("DejaVu Sans Mono")
+            base.setStyleHint(QFont.StyleHint.TypeWriter)
+            base.setPixelSize(max(7, min(12, self.height() // 46)))
+            small = QFont(base)
+            small.setPixelSize(max(6, int(round(base.pixelSize() * 0.86))))
+            p.setFont(small)
+
+            # axis cross
+            p.setPen(QPen(QColor(PAL["axis"]), 1.0, Qt.PenStyle.DashLine))
+            if z0 <= 0.0 <= z1:
+                x = self.to_px(0.0, 0.0).x()
+                p.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+            if r0 <= 0.0 <= r1:
+                y = self.to_px(0.0, 0.0).y()
+                p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+
+            # component rectangles (node index space -> data space)
+            p.setBrush(QBrush(QColor(PAL["comp"])))
+            p.setPen(QPen(QColor(PAL["comp_edge"]), 1.0))
+            for sec in d.sections:
+                for row in sec.rows:
+                    ja, jb = row.as_int(0), row.as_int(1)
+                    ia, ib = row.as_int(2), row.as_int(3)
+                    j1 = self._col_pos(ja)
+                    j2 = self._col_pos(jb)
+                    i1 = self._row_pos(ia)
+                    i2 = self._row_pos(ib)
+                    if None in (j1, j2, i1, i2):
+                        continue
+                    za, zb = d.z(i1, j1), d.z(i2, j2)
+                    ra, rb = d.r(i1, j1), d.r(i2, j2)
+                    pa = self.to_px(min(za, zb), max(ra, rb))
+                    pb = self.to_px(max(za, zb), min(ra, rb))
+                    p.drawRect(QRectF(pa, pb).normalized())
+
+            # mesh lines
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for j in range(d.n_cols):
+                poly = [self.to_px(d.z(i, j), d.r(i, j)) for i in range(d.n_rows)]
+                p.setPen(QPen(QColor(PAL["grid"]), 1.0))
+                p.drawPolyline(QPolygonF(poly))
+            for i in range(d.n_rows):
+                poly = [self.to_px(d.z(i, j), d.r(i, j)) for j in range(d.n_cols)]
+                p.setPen(QPen(QColor(PAL["grid"]), 1.0))
+                p.drawPolyline(QPolygonF(poly))
+
+            # nodes
+            if self.show_nodes:
+                for i in range(d.n_rows):
+                    for j in range(d.n_cols):
+                        pt = self.to_px(d.z(i, j), d.r(i, j))
+                        if (i, j) == self.sel:
+                            p.setBrush(QBrush(QColor(PAL["sel"])))
+                            p.setPen(QPen(QColor(PAL["sel"]), 1.0))
+                            p.drawEllipse(pt, 5.0, 5.0)
+                        elif (i, j) == self._hover:
+                            p.setBrush(QBrush(QColor(PAL["sel"])))
+                            p.setPen(QPen(QColor(PAL["sel"]), 1.0))
+                            p.drawEllipse(pt, 4.0, 4.0)
+                        else:
+                            p.setBrush(QBrush(QColor(PAL["node"])))
+                            p.setPen(QPen(QColor(PAL["node"]), 1.0))
+                            p.drawEllipse(pt, 3.2, 3.2)
+
+            # axis labels
+            p.setFont(small)
+            p.setPen(QColor(PAL["text"]))
+            fm = p.fontMetrics()
+            p.drawText(QPointF(box.left(), box.bottom() + fm.height() + 4),
+                       "z (mm)")
+            p.save()
+            p.translate(12.0, box.top() + 4)
+            p.rotate(-90)
+            p.drawText(QPointF(0, 0), "r (mm)")
+            p.restore()
+            for k in range(5):
+                zv = z0 + (z1 - z0) * k / 4.0
+                pt = self.to_px(zv, 0.0)
+                t = "%.2f" % zv
+                p.drawText(QPointF(pt.x() - fm.horizontalAdvance(t) / 2.0,
+                                   box.bottom() + fm.height() + 2), t)
+            for k in range(5):
+                rv = r0 + (r1 - r0) * k / 4.0
+                pt = self.to_px(0.0, rv)
+                t = "%.2f" % rv
+                p.drawText(QPointF(4.0, pt.y() + 4), t)
+
+            # node index labels for the selected row/column
+            if self.show_labels:
+                i, j = self.sel
+                if i < d.n_rows and j < d.n_cols:
+                    z, r = d.node(i, j)
+                    pt = self.to_px(z, r)
+                    txt = "i=%d  j=%d   z=%.3f  r=%.3f" % (
+                        d.row_index(i), d.col_index(j), z, r)
+                    p.setPen(QColor(PAL["sel"]))
+                    p.drawText(QPointF(pt.x() + 8, pt.y() - 6), txt)
+
+            p.setPen(QPen(QColor("#94a3b8"), 1.0))
+            p.drawRect(box)
+            p.setPen(QColor(PAL["dim"]))
+            p.drawText(QPointF(box.left(), box.top() - 8),
+                       "%d z lines x %d r lines   zoom %.2fx   drag: %s"
+                       % (d.n_cols, d.n_rows, self.zoom, self._mode_text()))
+            p.end()
+
+        def _mode_text(self):
+            for k, t in DRAG_MODES:
+                if k == self.drag_mode:
+                    return t
+            return self.drag_mode
+
+        def _col_pos(self, idx):
+            d = self.doc
+            for j in range(d.n_cols):
+                if d.col_index(j) == idx:
+                    return j
+            if idx <= d.col_index(0):
+                return 0
+            if idx >= d.col_index(d.n_cols - 1):
+                return d.n_cols - 1
+            return None
+
+        def _row_pos(self, idx):
+            d = self.doc
+            for i in range(d.n_rows):
+                if d.row_index(i) == idx:
+                    return i
+            if idx <= d.row_index(0):
+                return 0
+            if idx >= d.row_index(d.n_rows - 1):
+                return d.n_rows - 1
+            return None
+
+    class MeshEditorWindow(QMainWindow):
+        """The editor window: drag canvas on the left, number grids on the right.
+
+        Every edit is undoable and, most importantly, saving only rewrites the
+        values that were actually touched, so the rest of the file keeps the
+        byte layout the 2005 solver expects.
+        """
+
+        def __init__(self, path=None, parent=None):
+            super().__init__(parent)
+            self.doc = None
+            self._undo = []
+            self._redo = []
+            self._block = False
+            self._node = (0, 0)
+            self._last_dir = os.path.dirname(os.path.abspath(path)) if path else ""
+            self.setWindowTitle("OPTICS 메쉬 편집기")
+            self.resize(1340, 880)
+            self._build_ui()
+            self._update_title()
+            if path:
+                self.open_file(path)
+
+        # -- construction --------------------------------------------------
+        def _build_ui(self):
+            self.canvas = MeshCanvas(self)
+            self.canvas.nodeSelected.connect(self.on_node_selected)
+            self.canvas.nodesChanged.connect(self.on_canvas_changed)
+            self.canvas.dragStarted.connect(lambda: self.push_undo("드래그"))
+
+            right = QTabWidget(self)
+            right.addTab(self._build_grid_tab(), "값 표")
+            right.addTab(self._build_node_tab(), "노드/구조")
+            right.addTab(self._build_comp_tab(), "구성요소")
+            right.addTab(self._build_raw_tab(), "원본 텍스트")
+
+            split = QSplitter(Qt.Orientation.Horizontal, self)
+            split.addWidget(self.canvas)
+            split.addWidget(right)
+            split.setStretchFactor(0, 3)
+            split.setStretchFactor(1, 2)
+            split.setSizes([760, 560])
+            self.setCentralWidget(split)
+
+            self._build_actions()
+            self.statusBar().showMessage(
+                "노드를 마우스로 끌거나 표의 숫자를 고치세요. 저장은 파일 메뉴에서.")
+
+        def _build_actions(self):
+            tb = QToolBar("주요 기능", self)
+            tb.setMovable(True)
+            self.addToolBar(tb)
+
+            self.act_open = QAction("열기", self)
+            self.act_open.setShortcut("Ctrl+O")
+            self.act_open.triggered.connect(lambda: self.open_file())
+            self.act_new = QAction("새 메쉬", self)
+            self.act_new.setShortcut("Ctrl+N")
+            self.act_new.triggered.connect(self.new_from_template)
+            self.act_save = QAction("저장", self)
+            self.act_save.setShortcut("Ctrl+S")
+            self.act_save.triggered.connect(self.save)
+            self.act_save_as = QAction("다른 이름으로 저장", self)
+            self.act_save_as.setShortcut("Ctrl+Shift+S")
+            self.act_save_as.triggered.connect(self.save_as)
+            self.act_undo = QAction("실행 취소", self)
+            self.act_undo.setShortcut("Ctrl+Z")
+            self.act_undo.triggered.connect(self.undo)
+            self.act_redo = QAction("다시 실행", self)
+            self.act_redo.setShortcut("Ctrl+Y")
+            self.act_redo.triggered.connect(self.redo)
+            self.act_fit = QAction("화면 맞춤", self)
+            self.act_fit.setShortcut("Ctrl+0")
+            self.act_fit.triggered.connect(self.fit_view)
+
+            self.act_labels = QAction("값 말풍선", self)
+            self.act_labels.setCheckable(True)
+            self.act_labels.setChecked(True)
+            self.act_labels.toggled.connect(self.toggle_labels)
+            self.act_nodes = QAction("노드 표시", self)
+            self.act_nodes.setCheckable(True)
+            self.act_nodes.setChecked(True)
+            self.act_nodes.toggled.connect(self.toggle_nodes)
+            self.act_equal = QAction("1:1 비율", self)
+            self.act_equal.setCheckable(True)
+            self.act_equal.setChecked(True)
+            self.act_equal.toggled.connect(self.toggle_equal)
+
+            for act in (self.act_open, self.act_new, self.act_save,
+                        self.act_save_as):
+                tb.addAction(act)
+            tb.addSeparator()
+            for act in (self.act_undo, self.act_redo):
+                tb.addAction(act)
+            tb.addSeparator()
+            tb.addAction(self.act_fit)
+            tb.addSeparator()
+            for act in (self.act_labels, self.act_nodes, self.act_equal):
+                tb.addAction(act)
+
+            m = self.menuBar().addMenu("파일")
+            for act in (self.act_open, self.act_new):
+                m.addAction(act)
+            m.addSeparator()
+            for act in (self.act_save, self.act_save_as):
+                m.addAction(act)
+            m.addSeparator()
+            act_quit = QAction("끝내기", self)
+            act_quit.setShortcut("Ctrl+Q")
+            act_quit.triggered.connect(self.close)
+            m.addAction(act_quit)
+
+            m = self.menuBar().addMenu("편집")
+            m.addAction(self.act_undo)
+            m.addAction(self.act_redo)
+            m.addSeparator()
+            act_valid = QAction("물리 검사 다시 실행", self)
+            act_valid.triggered.connect(self.refresh_validity)
+            m.addAction(act_valid)
+
+            m = self.menuBar().addMenu("보기")
+            for act in (self.act_fit, self.act_labels, self.act_nodes,
+                        self.act_equal):
+                m.addAction(act)
+
+        # -- right hand side tabs ------------------------------------------
+        def _make_table(self):
+            t = QTableWidget(self)
+            t.setAlternatingRowColors(True)
+            t.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.ResizeToContents)
+            t.verticalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.ResizeToContents)
+            t.itemChanged.connect(lambda it, tt=t: self.on_cell_changed(tt, it))
+            t.itemSelectionChanged.connect(lambda tt=t: self.on_table_selection(tt))
+            return t
+
+        def _build_grid_tab(self):
+            w = QWidget(self)
+            lay = QVBoxLayout(w)
+            self.grid_tabs = QTabWidget(w)
+            self.tbl_z = self._make_table()
+            self.tbl_r = self._make_table()
+            self.grid_tabs.addTab(self.tbl_z, "z 좌표 (mm)")
+            self.grid_tabs.addTab(self.tbl_r, "r 좌표 (mm)")
+            lay.addWidget(self.grid_tabs)
+            hint = QLabel(
+                "각 칸을 두 번 누르면 숫자를 직접 고칠 수 있습니다.  "
+                "맨 윗줄 / 맨 왼쪽 열의 숫자는 메쉬선 노드 번호입니다.",
+                w)
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+            return w
+
+        def _build_node_tab(self):
+            w = QWidget(self)
+            lay = QVBoxLayout(w)
+
+            gb = QGroupBox("선택한 노드", w)
+            form = QFormLayout(gb)
+            self.sp_i = QSpinBox(gb)
+            self.sp_i.setRange(1, 1)
+            self.sp_j = QSpinBox(gb)
+            self.sp_j.setRange(1, 1)
+            self.lb_rowid = QLabel("-", gb)
+            self.lb_colid = QLabel("-", gb)
+            self.sp_z = QDoubleSpinBox(gb)
+            self.sp_z.setDecimals(3)
+            self.sp_z.setRange(-1.0e4, 1.0e4)
+            self.sp_z.setSingleStep(0.1)
+            self.sp_z.setSuffix(" mm")
+            self.sp_r = QDoubleSpinBox(gb)
+            self.sp_r.setDecimals(3)
+            self.sp_r.setRange(-1.0e4, 1.0e4)
+            self.sp_r.setSingleStep(0.1)
+            self.sp_r.setSuffix(" mm")
+            form.addRow("행 i (r 선)", self.sp_i)
+            form.addRow("열 j (z 선)", self.sp_j)
+            form.addRow("행 노드 번호", self.lb_rowid)
+            form.addRow("열 노드 번호", self.lb_colid)
+            form.addRow("z 좌표", self.sp_z)
+            form.addRow("r 좌표", self.sp_r)
+            row = QHBoxLayout()
+            self.btn_apply = QPushButton("이 노드 값 적용", gb)
+            self.btn_apply.setDefault(True)
+            self.btn_apply.clicked.connect(self.apply_node)
+            self.btn_rename = QPushButton("노드 번호 바꾸기", gb)
+            self.btn_rename.clicked.connect(self.rename_nodes)
+            row.addWidget(self.btn_apply)
+            row.addWidget(self.btn_rename)
+            form.addRow(row)
+            lay.addWidget(gb)
+
+            gb2 = QGroupBox("메쉬 구조", w)
+            v2 = QVBoxLayout(gb2)
+            row2 = QHBoxLayout()
+            self.btn_row_add = QPushButton("행 추가 (위/아래 사이)", gb2)
+            self.btn_row_add.clicked.connect(self.insert_row)
+            self.btn_row_del = QPushButton("행 삭제", gb2)
+            self.btn_row_del.clicked.connect(self.delete_row)
+            row2.addWidget(self.btn_row_add)
+            row2.addWidget(self.btn_row_del)
+            v2.addLayout(row2)
+            row3 = QHBoxLayout()
+            self.btn_col_add = QPushButton("열 추가 (좌/우 사이)", gb2)
+            self.btn_col_add.clicked.connect(self.insert_col)
+            self.btn_col_del = QPushButton("열 삭제", gb2)
+            self.btn_col_del.clicked.connect(self.delete_col)
+            row3.addWidget(self.btn_col_add)
+            row3.addWidget(self.btn_col_del)
+            v2.addLayout(row3)
+            note = QLabel(
+                "새 메쉬선은 이웃한 두 선의 중간값으로 만들어지고, 노드 번호는 "
+                "(a+b)/2 의 정수가 됩니다.  두 선의 번호 차가 2 이상이어야 합니다.", gb2)
+            note.setWordWrap(True)
+            v2.addWidget(note)
+            lay.addWidget(gb2)
+
+            gb3 = QGroupBox("물리 검사", w)
+            v3 = QVBoxLayout(gb3)
+            self.val_view = QPlainTextEdit(gb3)
+            self.val_view.setReadOnly(True)
+            self.val_view.setMaximumHeight(130)
+            v3.addWidget(self.val_view)
+            lay.addWidget(gb3)
+            lay.addStretch(1)
+            return w
+
+        def _build_comp_tab(self):
+            w = QWidget(self)
+            lay = QVBoxLayout(w)
+            self.tbl_comp = QTableWidget(self)
+            self.tbl_comp.setColumnCount(6)
+            self.tbl_comp.setHorizontalHeaderLabels(
+                ["블록", "열 시작", "열 끝", "행 시작", "행 끝", "값(par)"])
+            self.tbl_comp.setAlternatingRowColors(True)
+            self.tbl_comp.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.ResizeToContents)
+            self.tbl_comp.itemChanged.connect(self.on_comp_changed)
+            self.tbl_comp.itemSelectionChanged.connect(self.on_comp_selected)
+            lay.addWidget(self.tbl_comp)
+            hint = QLabel(
+                "구성요소(폴피스/코일) 사각형을 노드 번호로 지정합니다.  값(par)은 "
+                "재질 상수이며 폴피스 1000, 코일 1000000 처럼 씁니다.", w)
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+            return w
+
+        def _build_raw_tab(self):
+            w = QWidget(self)
+            lay = QVBoxLayout(w)
+            self.raw_view = QPlainTextEdit(w)
+            self.raw_view.setReadOnly(True)
+            f = QFont("DejaVu Sans Mono")
+            f.setStyleHint(QFont.StyleHint.TypeWriter)
+            self.raw_view.setFont(f)
+            lay.addWidget(self.raw_view)
+            hint = QLabel(
+                "저장될 파일의 내용입니다.  손대지 않은 줄은 원본 바이트 그대로 "
+                "남습니다.", w)
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+            return w
+
+        # -- document plumbing ---------------------------------------------
+        def _update_title(self):
+            name = os.path.basename(self.doc.path) if (self.doc and self.doc.path) \
+                else "제목 없음"
+            mark = " *" if (self.doc and self.doc.dirty) else ""
+            self.setWindowTitle("OPTICS 메쉬 편집기 - %s%s" % (name, mark))
+
+        def push_undo(self, label=""):
+            if self.doc is None or self._block:
+                return
+            snap = self.doc.snapshot()
+            if self._undo and self._undo[-1][1] == snap:
+                return
+            self._undo.append((label, snap))
+            if len(self._undo) > 120:
+                self._undo.pop(0)
+            self._redo = []
+
+        def undo(self):
+            if not self._undo or self.doc is None:
+                return
+            label, snap = self._undo.pop()
+            self._redo.append((label, self.doc.snapshot()))
+            self.doc.restore(snap)
+            self.refresh_all()
+            self.statusBar().showMessage("실행 취소: %s" % (label or "편집"))
+
+        def redo(self):
+            if not self._redo or self.doc is None:
+                return
+            label, snap = self._redo.pop()
+            self._undo.append((label, self.doc.snapshot()))
+            self.doc.restore(snap)
+            self.refresh_all()
+            self.statusBar().showMessage("다시 실행: %s" % (label or "편집"))
+
+        def open_file(self, path=None):
+            if self.doc is not None and self.doc.dirty:
+                if not self._confirm_discard():
+                    return
+            if not path:
+                path, _ = QFileDialog.getOpenFileName(
+                    self, "메쉬 .dat 열기", self._last_dir,
+                    "OPTICS 메쉬 (*.dat);;모든 파일 (*)")
+            if not path:
+                return
+            try:
+                doc = MeshDoc.load(path)
+            except Exception as exc:
+                QMessageBox.critical(self, "열기 실패",
+                                     "%s\n\n%s" % (path, exc))
+                return
+            self._last_dir = os.path.dirname(os.path.abspath(path))
+            self._undo = []
+            self._redo = []
+            self.doc = doc
+            self.canvas.set_doc(doc)
+            self._node = (0, 0)
+            self._sync_spin_ranges()
+            self.refresh_all()
+            self.statusBar().showMessage(
+                "열었습니다: %s   (%d x %d, %d 블록)"
+                % (os.path.basename(path), doc.n_cols, doc.n_rows,
+                   len(doc.sections)))
+
+        def new_from_template(self):
+            keys = list(TEMPLATES.keys())
+            names = [TEMPLATES[k][0] for k in keys]
+            dlg = QDialog(self)
+            dlg.setWindowTitle("새 메쉬 만들기")
+            v = QVBoxLayout(dlg)
+            v.addWidget(QLabel("처음 만들 메쉬 종류를 고르세요:", dlg))
+            cb = QComboBox(dlg)
+            cb.addItems(names)
+            v.addWidget(cb)
+            form = QFormLayout()
+            sp0 = QDoubleSpinBox(dlg)
+            sp0.setRange(-1.0e4, 0.0)
+            sp0.setValue(-60.0)
+            sp0.setSuffix(" mm")
+            sp1 = QDoubleSpinBox(dlg)
+            sp1.setRange(0.0, 1.0e4)
+            sp1.setValue(60.0)
+            sp1.setSuffix(" mm")
+            spr = QDoubleSpinBox(dlg)
+            spr.setRange(0.1, 1.0e4)
+            spr.setValue(40.0)
+            spr.setSuffix(" mm")
+            form.addRow("z 시작", sp0)
+            form.addRow("z 끝", sp1)
+            form.addRow("최대 반경 r", spr)
+            v.addLayout(form)
+            bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                  QDialogButtonBox.StandardButton.Cancel, dlg)
+            bb.accepted.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            v.addWidget(bb)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            key = keys[cb.currentIndex()]
+            text = TEMPLATES[key][1](sp0.value(), sp1.value(), spr.value())
+            doc = MeshDoc()
+            doc.newline = "\r\n"
+            doc.trailing_nl = False
+            doc.parse(text.split("\r\n"))
+            doc.path = None
+            doc.dirty = True
+            self.doc = doc
+            self._undo = []
+            self._redo = []
+            self.canvas.set_doc(doc)
+            self._node = (0, 0)
+            self._sync_spin_ranges()
+            self.refresh_all()
+            self.statusBar().showMessage(
+                "새 메쉬를 만들었습니다 (%s). 저장하면 .dat 파일이 됩니다."
+                % TEMPLATES[key][0])
+
+        def save(self):
+            if self.doc is None:
+                return False
+            if not self.doc.path:
+                return self.save_as()
+            return self._do_save(self.doc.path)
+
+        def save_as(self):
+            if self.doc is None:
+                return False
+            start = self.doc.path or os.path.join(self._last_dir or ".",
+                                                  "new_mesh.dat")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "메쉬 .dat 저장", start, "OPTICS 메쉬 (*.dat);;모든 파일 (*)")
+            if not path:
+                return False
+            if not os.path.splitext(path)[1]:
+                path += ".dat"
+            return self._do_save(path)
+
+        def _do_save(self, path):
+            msgs = self.doc.validate()
+            if msgs:
+                txt = "\n".join("  - " + m for m in msgs[:12])
+                if len(msgs) > 12:
+                    txt += "\n  ... 외 %d 건" % (len(msgs) - 12)
+                r = QMessageBox.question(
+                    self, "물리 검사 경고",
+                    "아래 항목이 물리적으로 이상합니다.\n\n%s\n\n그래도 저장할까요?"
+                    % txt,
+                    QMessageBox.StandardButton.Save |
+                    QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Save)
+                if r != QMessageBox.StandardButton.Save:
+                    return False
+            try:
+                self.doc.save(path)
+            except Exception as exc:
+                QMessageBox.critical(self, "저장 실패", "%s\n\n%s" % (path, exc))
+                return False
+            self._last_dir = os.path.dirname(os.path.abspath(path))
+            self._update_title()
+            self.refresh_validity()
+            self.refresh_raw()
+            self.statusBar().showMessage(
+                "저장 완료: %s  (md5 %s)" % (path, self.doc.md5()))
+            return True
+
+        def _confirm_discard(self):
+            r = QMessageBox.question(
+                self, "저장하지 않은 변경",
+                "저장하지 않은 변경이 있습니다. 버릴까요?",
+                QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)
+            return r == QMessageBox.StandardButton.Discard
+
+        def closeEvent(self, ev):
+            if self.doc is not None and self.doc.dirty:
+                if not self._confirm_discard():
+                    ev.ignore()
+                    return
+            ev.accept()
+
+        # -- view helpers ---------------------------------------------------
+        def fit_view(self):
+            self.canvas.fit()
+
+        def toggle_labels(self, on):
+            self.canvas.show_labels = bool(on)
+            self.canvas.update()
+
+        def toggle_nodes(self, on):
+            self.canvas.show_nodes = bool(on)
+            self.canvas.update()
+
+        def toggle_equal(self, on):
+            self.canvas.equal_scale = bool(on)
+            self.canvas.update()
+
+        # -- refreshing -----------------------------------------------------
+        def refresh_all(self):
+            self._sync_spin_ranges()
+            self.fill_tables()
+            self.fill_comp_table()
+            self.refresh_validity()
+            self.refresh_raw()
+            self._update_title()
+            self.canvas.update()
+
+        def _sync_spin_ranges(self):
+            d = self.doc
+            if d is None:
+                for sp in (self.sp_i, self.sp_j):
+                    sp.setRange(1, 1)
+                return
+            self.sp_i.setRange(1, d.n_rows)
+            self.sp_j.setRange(1, d.n_cols)
+            i = min(max(self._node[0] + 1, 1), d.n_rows)
+            j = min(max(self._node[1] + 1, 1), d.n_cols)
+            self._block = True
+            self.sp_i.setValue(i)
+            self.sp_j.setValue(j)
+            self._block = False
+            self._show_node_in_spins(i - 1, j - 1)
+
+        def _show_node_in_spins(self, i, j):
+            d = self.doc
+            if d is None:
+                return
+            self._block = True
+            self.sp_z.setValue(d.z(i, j))
+            self.sp_r.setValue(d.r(i, j))
+            self.lb_rowid.setText(str(d.row_index(i)))
+            self.lb_colid.setText(str(d.col_index(j)))
+            self._block = False
+
+        def fill_tables(self):
+            d = self.doc
+            self._block = True
+            try:
+                for tbl, getter in ((self.tbl_z, d.z if d else None),
+                                    (self.tbl_r, d.r if d else None)):
+                    if d is None or getter is None:
+                        tbl.clear()
+                        tbl.setRowCount(0)
+                        tbl.setColumnCount(0)
+                        continue
+                    tbl.setRowCount(d.n_rows + 1)
+                    tbl.setColumnCount(d.n_cols + 1)
+                    tbl.setHorizontalHeaderItem(
+                        0, QTableWidgetItem("IDX"))
+                    tbl.setVerticalHeaderItem(0, QTableWidgetItem("IDX"))
+                    for j in range(d.n_cols):
+                        tbl.setHorizontalHeaderItem(
+                            j + 1, QTableWidgetItem("%d" % d.col_index(j)))
+                    for i in range(d.n_rows):
+                        tbl.setVerticalHeaderItem(
+                            i + 1, QTableWidgetItem("%d" % d.row_index(i)))
+                    head = QTableWidgetItem("IDX")
+                    head.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    tbl.setItem(0, 0, head)
+                    for j in range(d.n_cols):
+                        it = QTableWidgetItem("%d" % d.col_index(j))
+                        it.setForeground(QBrush(QColor(PAL["dim"])))
+                        tbl.setItem(0, j + 1, it)
+                    for i in range(d.n_rows):
+                        it = QTableWidgetItem("%d" % d.row_index(i))
+                        it.setForeground(QBrush(QColor(PAL["dim"])))
+                        tbl.setItem(i + 1, 0, it)
+                    for i in range(d.n_rows):
+                        for j in range(d.n_cols):
+                            it = QTableWidgetItem(
+                                "%.3f" % getter(i, j))
+                            it.setTextAlignment(
+                                Qt.AlignmentFlag.AlignRight |
+                                Qt.AlignmentFlag.AlignVCenter)
+                            tbl.setItem(i + 1, j + 1, it)
+                    # highlight the selected node
+                    i, j = self._node
+                    if 0 <= i < d.n_rows and 0 <= j < d.n_cols:
+                        sel = tbl.item(i + 1, j + 1)
+                        if sel is not None:
+                            sel.setBackground(QBrush(QColor("#fde68a")))
+            finally:
+                self._block = False
+
+        def fill_comp_table(self):
+            d = self.doc
+            self._block = True
+            try:
+                self.tbl_comp.clearContents()
+                if d is None:
+                    self.tbl_comp.setRowCount(0)
+                    return
+                rows = []
+                for si, sec in enumerate(d.sections):
+                    for row in sec.rows:
+                        rows.append((si, row))
+                self.tbl_comp.setRowCount(len(rows))
+                for n, (si, row) in enumerate(rows):
+                    it = QTableWidgetItem("블록 %d" % (si + 1))
+                    it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    self.tbl_comp.setItem(n, 0, it)
+                    for k in range(4):
+                        it = QTableWidgetItem(str(row.as_int(k)))
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignRight |
+                                            Qt.AlignmentFlag.AlignVCenter)
+                        self.tbl_comp.setItem(n, k + 1, it)
+                    par = row.cells[4] if len(row) > 4 else "1"
+                    it = QTableWidgetItem(par)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight |
+                                        Qt.AlignmentFlag.AlignVCenter)
+                    self.tbl_comp.setItem(n, 5, it)
+            finally:
+                self._block = False
+
+        def refresh_validity(self):
+            d = self.doc
+            if d is None:
+                self.val_view.setPlainText("메쉬를 열거나 새로 만드세요.")
+                return
+            msgs = d.validate()
+            extra = [n for n in d.notes if n]
+            z0, z1, r0, r1 = d.bbox()
+            lines = ["z: %d 선  (%.2f .. %.2f mm)" % (d.n_cols, z0, z1),
+                     "r: %d 선  (%.2f .. %.2f mm)" % (d.n_rows, r0, r1),
+                     ""]
+            if msgs:
+                lines.append("경고 %d 건:" % len(msgs))
+                lines += ["  - " + m for m in msgs[:20]]
+                if len(msgs) > 20:
+                    lines.append("  ... 외 %d 건" % (len(msgs) - 20))
+            else:
+                lines.append("물리 검사 통과 (z 증가, r 단조, 구성요소 범위 정상)")
+            if extra:
+                lines.append("")
+                lines.append("참고:")
+                lines += ["  - " + m for m in extra[:8]]
+            self.val_view.setPlainText("\n".join(lines))
+
+        def refresh_raw(self):
+            d = self.doc
+            if d is None:
+                self.raw_view.setPlainText("")
+                return
+            text = d.to_text()
+            self.raw_view.setPlainText(text.replace("\r\n", "\n"))
+
+        # -- table edits ----------------------------------------------------
+        def on_cell_changed(self, tbl, item):
+            d = self.doc
+            if d is None or self._block or item is None:
+                return
+            r, c = item.row(), item.column()
+            which = "z" if tbl is self.tbl_z else "r"
+            txt = item.text().strip()
+            if r == 0 and c == 0:
+                return
+            self.push_undo("%s 표 셀 수정" % which)
+            try:
+                if r == 0:                      # z-line node number
+                    d.set_col_index(c - 1, int(float(txt)))
+                elif c == 0:                    # r-line node number
+                    d.set_row_index(r - 1, int(float(txt)))
+                else:                           # coordinate
+                    val = float(txt)
+                    if which == "z":
+                        d.set_z(r - 1, c - 1, val)
+                    else:
+                        d.set_r(r - 1, c - 1, val)
+            except ValueError:
+                QMessageBox.warning(self, "숫자 오류",
+                                    "%r 은(는) 숫자가 아닙니다." % txt)
+                self.refresh_all()
+                return
+            self._node = (max(0, r - 1), max(0, c - 1))
+            # Rebuilding the table from inside itemChanged would delete the
+            # very QTableWidgetItem Qt is still holding, so defer one event
+            # loop turn.
+            QTimer.singleShot(0, self.refresh_all)
+            self.statusBar().showMessage("수정: %s[%d,%d] = %s"
+                                         % (which, r, c, txt))
+
+        def on_table_selection(self, tbl):
+            if self._block or self.doc is None:
+                return
+            items = tbl.selectedItems()
+            if not items:
+                return
+            it = items[0]
+            d = self.doc
+            i = min(max(it.row() - 1, 0), d.n_rows - 1)
+            j = min(max(it.column() - 1, 0), d.n_cols - 1)
+            self._node = (i, j)
+            self.canvas.sel = (i, j)
+            self._sync_spin_ranges()
+            self.canvas.update()
+
+        def on_node_selected(self, i, j):
+            self._node = (i, j)
+            self._sync_spin_ranges()
+            tbl = self.tbl_z
+            self._block = True
+            try:
+                tbl.setCurrentCell(i + 1, j + 1)
+            finally:
+                self._block = False
+            self.statusBar().showMessage(
+                "노드 선택: i=%d (r 선 %d)  j=%d (z 선 %d)  z=%.3f  r=%.3f"
+                % (i + 1, self.doc.row_index(i), j + 1,
+                   self.doc.col_index(j), self.doc.z(i, j), self.doc.r(i, j)))
+
+        def on_canvas_changed(self):
+            if self.doc is None:
+                return
+            self._sync_spin_ranges()
+            self.fill_tables()
+            self.refresh_validity()
+            self.refresh_raw()
+            self._update_title()
+
+        def refresh_val_only(self):
+            d = self.doc
+            if d is None:
+                return
+            msgs = d.validate()
+            if msgs:
+                self.val_view.setPlainText(
+                    "경고 %d 건:\n" % len(msgs)
+                    + "\n".join("  - " + m for m in msgs[:20]))
+            else:
+                self.val_view.setPlainText(
+                    "물리 검사 통과 (z 증가, r 단조, 구성요소 범위 정상)")
+
+        # -- node editor ----------------------------------------------------
+        def _spin_node(self):
+            return self.sp_i.value() - 1, self.sp_j.value() - 1
+
+        def apply_node(self):
+            d = self.doc
+            if d is None:
+                return
+            i, j = self._spin_node()
+            self.push_undo("노드 값 입력")
+            d.set_node(i, j, self.sp_z.value(), self.sp_r.value())
+            self._node = (i, j)
+            self.canvas.sel = (i, j)
+            self.refresh_all()
+            self.statusBar().showMessage(
+                "노드 i=%d j=%d 값을 z=%.3f, r=%.3f 로 설정"
+                % (i + 1, j + 1, self.sp_z.value(), self.sp_r.value()))
+
+        def rename_nodes(self):
+            d = self.doc
+            if d is None:
+                return
+            i, j = self._spin_node()
+            dlg = QDialog(self)
+            dlg.setWindowTitle("메쉬선 노드 번호 바꾸기")
+            v = QVBoxLayout(dlg)
+            form = QFormLayout()
+            sp_row = QSpinBox(dlg)
+            sp_row.setRange(1, 10 ** 7)
+            sp_row.setValue(d.row_index(i))
+            sp_col = QSpinBox(dlg)
+            sp_col.setRange(1, 10 ** 7)
+            sp_col.setValue(d.col_index(j))
+            form.addRow("이 행(r 선) 번호", sp_row)
+            form.addRow("이 열(z 선) 번호", sp_col)
+            v.addLayout(form)
+            note = QLabel(
+                "노드 번호는 두 표(z/r)에 함께 쓰입니다.  값을 고치면 그 선의 "
+                "번호가 모두 바뀝니다.", dlg)
+            note.setWordWrap(True)
+            v.addWidget(note)
+            bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                  QDialogButtonBox.StandardButton.Cancel, dlg)
+            bb.accepted.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            v.addWidget(bb)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            self.push_undo("노드 번호 변경")
+            d.set_row_index(i, sp_row.value())
+            d.set_col_index(j, sp_col.value())
+            self.refresh_all()
+            self.statusBar().showMessage(
+                "노드 번호 변경: 행 %d, 열 %d"
+                % (sp_row.value(), sp_col.value()))
+
+        # -- structure ------------------------------------------------------
+        def insert_row(self):
+            d = self.doc
+            if d is None:
+                return
+            i, _j = self._spin_node()
+            if i >= d.n_rows - 1:
+                i = d.n_rows - 2
+            if i < 0:
+                return
+            k = d.best_gap_row(i)
+            if k is None:
+                QMessageBox.warning(
+                    self, "행 추가 실패",
+                    "노드 번호 간격이 2 이상인 이웃한 두 행이 없습니다.\n"
+                    "노드 번호를 바꾼 뒤 다시 시도하세요.")
+                return
+            self.push_undo("행 추가")
+            pos, msg = d.split_row(k, k + 1)
+            if pos is None:
+                if self._undo:
+                    self._undo.pop()
+                QMessageBox.warning(self, "행 추가 실패", msg)
+                return
+            self._node = (pos, self._node[1])
+            self.refresh_all()
+            self.statusBar().showMessage(msg)
+
+        def delete_row(self):
+            d = self.doc
+            if d is None:
+                return
+            i, _j = self._spin_node()
+            self.push_undo("행 삭제")
+            ok, msg = d.remove_row(i)
+            if not ok:
+                if self._undo:
+                    self._undo.pop()
+                QMessageBox.warning(self, "행 삭제 실패", msg)
+                return
+            self._node = (min(i, d.n_rows - 1), self._node[1])
+            self.refresh_all()
+            self.statusBar().showMessage(msg)
+
+        def insert_col(self):
+            d = self.doc
+            if d is None:
+                return
+            _i, j = self._spin_node()
+            if j >= d.n_cols - 1:
+                j = d.n_cols - 2
+            if j < 0:
+                return
+            k = d.best_gap_col(j)
+            if k is None:
+                QMessageBox.warning(
+                    self, "열 추가 실패",
+                    "노드 번호 간격이 2 이상인 이웃한 두 열이 없습니다.\n"
+                    "노드 번호를 바꾼 뒤 다시 시도하세요.")
+                return
+            self.push_undo("열 추가")
+            pos, msg = d.split_col(k, k + 1)
+            if pos is None:
+                if self._undo:
+                    self._undo.pop()
+                QMessageBox.warning(self, "열 추가 실패", msg)
+                return
+            self._node = (self._node[0], pos)
+            self.refresh_all()
+            self.statusBar().showMessage(msg)
+
+        def delete_col(self):
+            d = self.doc
+            if d is None:
+                return
+            _i, j = self._spin_node()
+            self.push_undo("열 삭제")
+            ok, msg = d.remove_col(j)
+            if not ok:
+                self._undo.pop() if self._undo else None
+                QMessageBox.warning(self, "열 삭제 실패", msg)
+                return
+            self._node = (self._node[0], min(j, d.n_cols - 1))
+            self.refresh_all()
+            self.statusBar().showMessage(msg)
+
+        # -- components -----------------------------------------------------
+        def on_comp_changed(self, item):
+            d = self.doc
+            if d is None or self._block or item is None:
+                return
+            n, c = item.row(), item.column()
+            rows = []
+            for sec in d.sections:
+                for row in sec.rows:
+                    rows.append(row)
+            if not (0 <= n < len(rows)) or c == 0:
+                return
+            txt = item.text().strip()
+            self.push_undo("구성요소 수정")
+            try:
+                if c == 5:
+                    rows[n].set(4, txt)
+                else:
+                    rows[n].set(c - 1, "%d" % int(float(txt)))
+            except ValueError:
+                QMessageBox.warning(self, "숫자 오류",
+                                    "%r 은(는) 숫자가 아닙니다." % txt)
+                self.refresh_all()
+                return
+            d.dirty = True
+            QTimer.singleShot(0, self.refresh_all)
+            self.statusBar().showMessage("구성요소 행 %d 수정" % (n + 1))
+
+        def on_comp_selected(self):
+            pass
+
+# --- CLI commands -----------------------------------------------------
+def _cmd_check(path):
+    doc = MeshDoc.load(path)
+    print("== %s ==" % path)
+    for line in doc.summary():
+        print("  " + line)
+    msgs = doc.validate()
+    if doc.notes:
+        print("  notes:")
+        for m in doc.notes:
+            print("    - " + m)
+    if msgs:
+        print("  물리 경고 %d건:" % len(msgs))
+        for m in msgs:
+            print("    - " + m)
+        return 1
+    print("  물리 검사 통과")
+    return 0
+
+def _cmd_roundtrip(path):
+    doc = MeshDoc.load(path)
+    text = doc.to_text()
+    raw = open(path, "rb").read()
+    orig_md5 = hashlib.md5(raw).hexdigest()
+    try:
+        blob = text.encode(doc.encoding)
+    except (UnicodeEncodeError, LookupError):
+        blob = text.encode("utf-8")
+    new_md5 = hashlib.md5(blob).hexdigest()
+    same = blob == raw
+    print("%-14s rows=%d cols=%d secs=%d post=%d  %s  (%d -> %d bytes)"
+          % (os.path.basename(path), doc.n_rows, doc.n_cols,
+             len(doc.sections),
+             sum(1 for e in doc.post if e[0] == "raw"),
+             "IDENTICAL" if same else "DIFFERENT",
+             len(raw), len(blob)))
+    print("  md5 %s -> %s" % (orig_md5, new_md5))
+    return 0 if same else 2
+
+def _cmd_tables(path):
+    doc = MeshDoc.load(path)
+    print("== %s ==" % path)
+    print("  title    : %s" % doc.title().strip())
+    pot, sym = doc.flags()
+    print("  pot/sym  : %d / %d" % (pot, sym))
+    print("  z lines  : " + " ".join("%g" % doc.col_index(j)
+                                      for j in range(doc.n_cols)))
+    for i in range(doc.n_rows):
+        print("  r %-5d  " % doc.row_index(i)
+              + " ".join("%8.3f" % doc.z(i, j)
+                         for j in range(doc.n_cols)))
+    print("")
+    for i in range(doc.n_rows):
+        print("  r %-5d  " % doc.row_index(i)
+              + " ".join("%8.3f" % doc.r(i, j)
+                         for j in range(doc.n_cols)))
+    for si, sec in enumerate(doc.sections, 1):
+        print("  블록 %d:" % si)
+        for row in sec.rows:
+            print("    " + row.text())
+    return 0
+
+def _selftest():
+    """Head-less checks: format round-trip, edits, templates, save/reload."""
+    fails = []
+
+    def ok(cond, what):
+        print("  %-6s %s" % ("PASS" if cond else "FAIL", what))
+        if not cond:
+            fails.append(what)
+
+    samples = []
+    base = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(base)
+    for rel in ("samples/cal_cl1_ol2_case2/CL1.dat",
+                "samples/cal_cl1_ol2_case2/OL2.dat",
+                "samples/cal_cl1_ol2_rtf/CL1.dat",
+                "samples/manual_mlensp1/mlensp1.dat"):
+        p = os.path.join(root, rel)
+        if os.path.isfile(p):
+            samples.append(p)
+    print("== round-trip ==")
+    for p in samples:
+        d = MeshDoc.load(p)
+        blob = d.to_text().encode(d.encoding, errors="replace")
+        ok(blob == open(p, "rb").read(),
+           "%s byte identical" % os.path.basename(p))
+
+    if not samples:
+        print("  (no sample .dat found, skipping)")
+        return 1 if fails else 0
+
+    print("== edit + save + reload ==")
+    src = samples[0]
+    d = MeshDoc.load(src)
+    i0, j0 = d.n_rows // 2, d.n_cols // 2
+    z0, r0 = d.node(i0, j0)
+    d.set_node(i0, j0, z0 + 1.25, r0 + 0.75)
+    ok(abs(d.z(i0, j0) - (z0 + 1.25)) < 1e-9, "set_node z")
+    ok(abs(d.r(i0, j0) - (r0 + 0.75)) < 1e-9, "set_node r")
+    snap = d.snapshot()
+    d.set_z(i0, j0, z0)
+    d.restore(snap)
+    ok(abs(d.z(i0, j0) - (z0 + 1.25)) < 1e-9, "snapshot/restore")
+    tmp = os.path.join(tempfile.gettempdir(), "meshedit_selftest.dat")
+    d.save(tmp)
+    d2 = MeshDoc.load(tmp)
+    ok(abs(d2.z(i0, j0) - d.z(i0, j0)) < 1e-9, "save + reload keeps z")
+    ok(abs(d2.r(i0, j0) - d.r(i0, j0)) < 1e-9, "save + reload keeps r")
+    ok(d2.n_cols == d.n_cols and d2.n_rows == d.n_rows, "shape preserved")
+    ok(len(d2.sections) == len(d.sections), "components preserved")
+
+    print("== structure ==")
+    d3 = MeshDoc.load(src)
+    nc0, nr0 = d3.n_cols, d3.n_rows
+    pos, msg = d3.split_col(0, 1)
+    ok(pos == 1 and d3.n_cols == nc0 + 1, "split_col -> %s" % msg)
+    pos, msg = d3.split_row(0, 1)
+    ok(pos == 1 and d3.n_rows == nr0 + 1, "split_row -> %s" % msg)
+    ok(d3.remove_col(1)[0] and d3.n_cols == nc0, "remove_col")
+    ok(d3.remove_row(1)[0] and d3.n_rows == nr0, "remove_row")
+
+    print("== templates ==")
+    for key, (name, fn) in TEMPLATES.items():
+        text = fn()
+        t = MeshDoc()
+        t.newline = "\r\n"
+        t.parse(text.split("\r\n"))
+        ok(not t.validate(), "%s template is physically valid" % key)
+        ok(t.n_cols >= 5 and t.n_rows >= 4,
+           "%s template is %dx%d" % (key, t.n_cols, t.n_rows))
+        path = os.path.join(tempfile.gettempdir(),
+                            "meshedit_%s.dat" % key)
+        t.save(path)
+        back = MeshDoc.load(path)
+        ok(back.n_cols == t.n_cols and back.n_rows == t.n_rows,
+           "%s template save + reload" % key)
+        os.remove(path)
+
+    print("== FEM parser acceptance ==")
+    try:
+        sys.path.insert(0, base)
+        import optics_fem
+        for key, (name, fn) in TEMPLATES.items():
+            text = fn()
+            path = os.path.join(tempfile.gettempdir(),
+                                "meshedit_fem_%s.dat" % key)
+            with open(path, "wb") as fp:
+                fp.write(text.encode("utf-8"))
+            try:
+                mesh = optics_fem.set_fem_mesh(path)
+                ok(mesh is not None,
+                   "optics_fem accepts the %s template (%s)"
+                   % (key, getattr(mesh, "mesh_name", "")))
+            except Exception as exc:
+                ok(False, "optics_fem %s template: %s" % (key, exc))
+            finally:
+                if os.path.exists(path):
+                    os.remove(path)
+        # and an edited real file
+        path = os.path.join(tempfile.gettempdir(),
+                            "meshedit_fem_edit.dat")
+        d4 = MeshDoc.load(src)
+        d4.set_node(1, 1, d4.z(1, 1) + 0.5, d4.r(1, 1))
+        d4.save(path)
+        try:
+            mesh = optics_fem.set_fem_mesh(path)
+            ok(mesh is not None, "optics_fem accepts an edited CL1 mesh")
+        except Exception as exc:
+            ok(False, "optics_fem edited mesh: %s" % exc)
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+    except ImportError as exc:
+        print("  (optics_fem not importable: %s)" % exc)
+    finally:
+        for junk in ("meshedit_selftest.dat",):
+            p = os.path.join(tempfile.gettempdir(), junk)
+            if os.path.exists(p):
+                os.remove(p)
+
+    print("")
+    if fails:
+        print("RESULT: %d FAILED" % len(fails))
+        return 1
+    print("RESULT: all checks passed")
+    return 0
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--selftest" in argv:
+        return _selftest()
+    for flag, fn in (("--check", _cmd_check),
+                     ("--roundtrip", _cmd_roundtrip),
+                     ("--tables", _cmd_tables)):
+        if flag in argv:
+            k = argv.index(flag)
+            rest = [a for a in argv[k + 1:] if not a.startswith("-")]
+            if not rest:
+                print("usage: %s %s FILE.dat" % (argv[0]
+                                                 if argv else "meshedit",
+                                                 flag))
+                return 2
+            return fn(rest[0])
+
+    if not _QT_AVAILABLE:
+        print("PyQt6 가 없어 편집기를 열 수 없습니다: %s" % _QT_IMPORT_ERROR)
+        print("형식 검사는 아래처럼 실행하세요:")
+        print("  python %s --check     FILE.dat" % os.path.basename(__file__))
+        print("  python %s --roundtrip FILE.dat" % os.path.basename(__file__))
+        print("  python %s --tables    FILE.dat" % os.path.basename(__file__))
+        return 3
+
+    app = QApplication(argv if argv else [sys.argv[0]])
+    app.setApplicationName("OPTICS 메쉬 편집기")
+    path = None
+    for a in argv:
+        if not a.startswith("-"):
+            path = a
+            break
+    win = MeshEditorWindow(path)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
