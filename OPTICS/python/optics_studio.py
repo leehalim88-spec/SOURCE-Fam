@@ -53,7 +53,7 @@ except Exception:                                   # pragma: no cover
     _QT_AVAILABLE = False
     _QT_IMPORT_ERROR = traceback.format_exc()
 
-APP_TITLE = "MEBS OPTICS Studio - 계산 + 메쉬 편집"
+STUDIO_TITLE = "MEBS OPTICS Studio - 계산 + 메쉬 편집"
 
 __all__ = ["StudioWindow", "same_path", "main"]
 
@@ -85,7 +85,7 @@ if _QT_AVAILABLE:
 
         def __init__(self, dat_path=None, parent=None):
             super().__init__(parent)
-            self.setWindowTitle(APP_TITLE)
+            self.setWindowTitle(STUDIO_TITLE)
             self.resize(1420, 920)
             self.setAcceptDrops(True)
 
@@ -331,53 +331,51 @@ if _QT_AVAILABLE:
             optics_gui.MainWindow._mesh_host = None
             ev.accept()
 
-    # -----------------------------------------------------------------------
-    # entry point
-    # -----------------------------------------------------------------------
-    def main(argv=None):
-        argv = list(sys.argv[1:] if argv is None else argv)
 
-        # delegate the mesh-editor CLI flags so this file can replace it
-        meshedit_cli = {"--check", "--roundtrip", "--tables", "--selftest"}
-        if meshedit_cli.intersection(argv):
-            return optics_meshedit.main(argv)
-
-        app = QApplication([sys.argv[0]] + argv)
-        app.setApplicationName(APP_TITLE)
-
-        if optics_gui.ENGINE_IMPORT_ERROR is not None:
-            QMessageBox.critical(
-                None, "OPTICS - 파일 없음",
-                "계산 모듈을 불러오지 못했습니다.\n\n"
-                "optics_studio.py 는 아래 파일들과 같은 폴더에 있어야 합니다.\n"
-                "    optics_fem.py / optics_com.py / optics_trace.py\n"
-                "    optics_aberr.py / optics_res.py / optics_layout.py\n"
-                "    optics_gui.py / optics_meshedit.py\n\n"
-                "확인한 폴더: %s\n\n%s"
-                % (os.path.dirname(os.path.abspath(__file__)),
-                   optics_gui.ENGINE_IMPORT_ERROR.strip().splitlines()[-1]))
-            return 1
-
-        path = None
-        for a in argv:
-            if not a.startswith("-"):
-                path = a
-                break
-        win = StudioWindow(path)
-        win.show()
-        return app.exec()
-
-
-else:                                               # pragma: no cover
-
-    class StudioWindow(object):                     # noqa: D101
-        def __init__(self, *a, **k):
-            raise RuntimeError("PyQt6 가 필요합니다:\n" + _QT_IMPORT_ERROR)
-
-    def main(argv=None):
+# ---------------------------------------------------------------------------
+# entry point
+#
+# Kept OUTSIDE the ``if _QT_AVAILABLE:`` block on purpose: the single-file
+# build merges this module into OPTICS.py, and the merged file needs one flat
+# ``main_studio()`` next to ``main_gui()`` / ``main_meshedit()``.
+# ---------------------------------------------------------------------------
+def main(argv=None):
+    if not _QT_AVAILABLE:                           # pragma: no cover
         print("PyQt6 가 없어 통합 창을 열 수 없습니다.")
         print(_QT_IMPORT_ERROR)
         return 3
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # delegate the mesh-editor CLI flags so this file can replace it
+    meshedit_cli = {"--check", "--roundtrip", "--tables", "--selftest"}
+    if meshedit_cli.intersection(argv):
+        return optics_meshedit.main(argv)
+
+    app = QApplication([sys.argv[0]] + argv)
+    app.setApplicationName(STUDIO_TITLE)
+
+    if optics_gui.ENGINE_IMPORT_ERROR is not None:
+        QMessageBox.critical(
+            None, "OPTICS - 파일 없음",
+            "계산 모듈을 불러오지 못했습니다.\n\n"
+            "optics_studio.py 는 아래 파일들과 같은 폴더에 있어야 합니다.\n"
+            "    optics_fem.py / optics_com.py / optics_trace.py\n"
+            "    optics_aberr.py / optics_res.py / optics_layout.py\n"
+            "    optics_gui.py / optics_meshedit.py\n\n"
+            "확인한 폴더: %s\n\n%s"
+            % (os.path.dirname(os.path.abspath(__file__)),
+               optics_gui.ENGINE_IMPORT_ERROR.strip().splitlines()[-1]))
+        return 1
+
+    path = None
+    for a in argv:
+        if not a.startswith("-"):
+            path = a
+            break
+    win = StudioWindow(path)
+    win.show()
+    return app.exec()
 
 
 if __name__ == "__main__":

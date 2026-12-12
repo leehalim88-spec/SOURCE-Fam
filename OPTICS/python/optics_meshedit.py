@@ -2773,7 +2773,7 @@ def _cmd_tables(path):
             print("    " + row.text())
     return 0
 
-def _selftest():
+def _selftest_meshedit():
     """Head-less checks: format round-trip, edits, templates, save/reload."""
     fails = []
 
@@ -2902,7 +2902,7 @@ def _selftest():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--selftest" in argv:
-        return _selftest()
+        return _selftest_meshedit()
     for flag, fn in (("--check", _cmd_check),
                      ("--roundtrip", _cmd_roundtrip),
                      ("--tables", _cmd_tables)):

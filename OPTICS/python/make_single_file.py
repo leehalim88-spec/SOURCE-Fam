@@ -52,15 +52,26 @@ MODULES = [
     "optics_res",
     "optics_layout",
     "optics_gui",
+    "optics_meshedit",
+    "optics_studio",
 ]
 
-SIBLING = r"optics_(?:fem|com|trace|aberr|res|layout)"
+SIBLING = r"optics_(?:fem|com|trace|aberr|res|layout|gui|meshedit|studio)"
 
 MAIN_RENAME = {
     "optics_res": "main_res",
     "optics_layout": "main_layout",
     "optics_gui": "main_gui",
+    "optics_meshedit": "main_meshedit",
+    "optics_studio": "main_studio",
 }
+
+# optics_meshedit.py and optics_studio.py each open their own
+# ``try: from PyQt6 ... except:`` guard and set ``_QT_AVAILABLE``.  The merged
+# file already has that flag from optics_gui, so the later modules get their own
+# private names instead of silently overwriting one another.
+MESHEDIT_QT_FLAG = ("_QT_AVAILABLE_EDIT", "_QT_IMPORT_ERROR_EDIT")
+STUDIO_QT_FLAG = ("_QT_AVAILABLE_STUDIO", "_QT_IMPORT_ERROR_STUDIO")
 
 # the guarded engine import in optics_gui.py; in the merged file the engine is
 # this very module, so the guard turns into plain markers.
@@ -243,11 +254,16 @@ def _selftest():
 def main(argv=None):
     """Single entry point for the merged script.
 
-    No arguments (or a ``.DAT`` path) starts the GUI.  The other switches
-    exist so the calculation can be driven from a console:
+    No arguments (or a ``.DAT`` path) starts the unified window: the
+    calculation tab and the mesh editor tab, exactly like ``optics_studio.py``
+    does when the modules are separate.  The other switches exist so the
+    calculation can be driven from a console:
 
         --res DAT OUT      write the .res report
         --png DAT OUT      write the column diagram
+        --check FILE.dat   inspect a mesh .dat
+        --roundtrip FILE   verify a mesh .dat survives a load/save cycle
+        --tables FILE      print both coordinate tables
         --selftest         run the built-in checks
     """
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -261,17 +277,24 @@ def main(argv=None):
     if argv and argv[0] == "--png":
         return main_layout(argv[1:])
 
+    if argv and argv[0] in ("--check", "--roundtrip", "--tables"):
+        return main_meshedit(argv)
+
     if argv and argv[0] in ("-h", "--help"):
         print("MEBS OPTICS GUI v2 - Python port (single file)")
         print()
-        print("  python OPTICS.py                 start the GUI")
-        print("  python OPTICS.py column.DAT      start the GUI and load a file")
+        print("  python OPTICS.py                 start the unified window")
+        print("                                   (① calculation  ② mesh editor)")
+        print("  python OPTICS.py column.DAT      start the window and load a file")
         print("  python OPTICS.py --res DAT OUT   write the .res report")
         print("  python OPTICS.py --png DAT OUT   write the column diagram")
+        print("  python OPTICS.py --check FILE    inspect a mesh .dat")
+        print("  python OPTICS.py --roundtrip FILE  check a mesh .dat round trip")
+        print("  python OPTICS.py --tables FILE   print the mesh coordinate tables")
         print("  python OPTICS.py --selftest      run the built-in checks")
         return 0
 
-    return main_gui([sys.argv[0]] + argv)
+    return main_studio(argv)
 
 
 if __name__ == "__main__":
@@ -362,6 +385,17 @@ def strip_module(mname, text):
                              "(was the file edited?)")
         text = text.replace(GUI_GUARD, GUI_GUARD_REPLACEMENT)
 
+    # optics_meshedit.py and optics_studio.py each carry their own
+    # ``try: from PyQt6 ... except:`` guard writing ``_QT_AVAILABLE``.  In one
+    # namespace the later modules would silently overwrite the flag the GUI
+    # depends on, so give each module a private copy before anything else.
+    if mname == "optics_meshedit":
+        text = sub_code(r"\b_QT_AVAILABLE\b", MESHEDIT_QT_FLAG[0], text)
+        text = sub_code(r"\b_QT_IMPORT_ERROR\b", MESHEDIT_QT_FLAG[1], text)
+    elif mname == "optics_studio":
+        text = sub_code(r"\b_QT_AVAILABLE\b", STUDIO_QT_FLAG[0], text)
+        text = sub_code(r"\b_QT_IMPORT_ERROR\b", STUDIO_QT_FLAG[1], text)
+
     # `from __future__` may only appear once, at the top of the merged file
     text = sub_code(r"^from __future__ import annotations[ \t]*\n", "", text)
 
@@ -380,6 +414,16 @@ def strip_module(mname, text):
 
     if mname in MAIN_RENAME:
         text = sub_code(r"^def main\(", "def %s(" % MAIN_RENAME[mname], text)
+
+    # ``optics_meshedit.main(...)`` must not collapse to the merged ``main()``:
+    # that would call itself forever.  Point it at the renamed entry point.
+    text = sub_code(r"\boptics_(\w+)\.main\(", r"main_\1(", text)
+
+    # cross-module Qt flag reads must follow the per-module rename
+    text = sub_code(r"\boptics_meshedit\._QT_AVAILABLE\b",
+                    MESHEDIT_QT_FLAG[0], text)
+    text = sub_code(r"\boptics_meshedit\._QT_IMPORT_ERROR\b",
+                    MESHEDIT_QT_FLAG[1], text)
 
     # module-qualified calls -> bare names
     text = sub_code(r"\b" + SIBLING + r"\.(\w+)", r"\1", text)
