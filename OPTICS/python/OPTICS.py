@@ -9441,8 +9441,8 @@ _QT_AVAILABLE_EDIT = True
 _QT_IMPORT_ERROR_EDIT = None
 try:
     from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
-    from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QPainter, QPen,
-                             QPolygonF)
+    from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QImage, QPainter,
+                             QPen, QPixmap, QPolygonF)
     from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog,
                                  QDialogButtonBox, QDoubleSpinBox,
                                  QFileDialog, QFormLayout, QGroupBox,
@@ -9635,11 +9635,23 @@ if _QT_AVAILABLE_EDIT:
         def _margin(self):
             return 58.0, 26.0, 18.0, 40.0        # left, top, right, bottom
 
+        def _size(self):
+            """Drawing surface size: the widget, or the export canvas.
+
+            ``render_pixmap`` paints into a detached image of its own size, so
+            ``_plot_rect`` asks here instead of reading ``self.width()``.
+            """
+            s = getattr(self, "_paint_size", None)
+            if s is not None:
+                return s
+            return self.width(), self.height()
+
         def _plot_rect(self):
             mL, mT, mR, mB = self._margin()
+            w, h = self._size()
             return QRectF(mL, mT,
-                          max(40.0, self.width() - mL - mR),
-                          max(40.0, self.height() - mT - mB))
+                          max(40.0, w - mL - mR),
+                          max(40.0, h - mT - mB))
 
         def _bbox(self):
             d = self.doc
@@ -9963,12 +9975,42 @@ if _QT_AVAILABLE_EDIT:
         def paintEvent(self, ev):
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            p.fillRect(self.rect(), QColor(PAL["bg"]))
+            self._draw(p)
+            p.end()
+
+        def render_pixmap(self, width=1700, height=900):
+            """Paint the mesh into a detached image of the requested size.
+
+            The widget's own geometry is left untouched, so the exported picture
+            can be much larger than the on-screen canvas.
+            """
+            w = max(320, int(width))
+            h = max(240, int(height))
+            img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(QColor(PAL["bg"]))
+            old = getattr(self, "_paint_size", None)
+            self._paint_size = (w, h)
+            try:
+                p = QPainter(img)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                self._draw(p)
+                p.end()
+            finally:
+                self._paint_size = old
+            return QPixmap.fromImage(img)
+
+        def save_mesh_png(self, path, width=1700, height=900):
+            """Write the mesh drawing to ``path`` as PNG. True on success."""
+            return bool(self.render_pixmap(width, height).save(path, "PNG"))
+
+        def _draw(self, p):
+            w, h = self._size()
+            area = QRectF(0.0, 0.0, float(w), float(h))
+            p.fillRect(area, QColor(PAL["bg"]))
             if self.doc is None:
                 p.setPen(QColor(PAL["dim"]))
-                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                p.drawText(area, Qt.AlignmentFlag.AlignCenter,
                            "메쉬 .dat 파일을 열거나 새로 만드세요")
-                p.end()
                 return
 
             d = self.doc
@@ -9978,7 +10020,7 @@ if _QT_AVAILABLE_EDIT:
 
             base = QFont("DejaVu Sans Mono")
             base.setStyleHint(QFont.StyleHint.TypeWriter)
-            base.setPixelSize(max(7, min(12, self.height() // 46)))
+            base.setPixelSize(max(7, min(12, int(h) // 46)))
             small = QFont(base)
             small.setPixelSize(max(6, int(round(base.pixelSize() * 0.86))))
             p.setFont(small)
@@ -10127,7 +10169,6 @@ if _QT_AVAILABLE_EDIT:
                 p.setFont(base)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter,
                            "여기에 놓으면 엽니다\n%s" % self.drop_hint)
-            p.end()
 
         def _mode_text(self):
             for k, t in DRAG_MODES:
@@ -10240,6 +10281,13 @@ if _QT_AVAILABLE_EDIT:
             self.act_fit = QAction("화면 맞춤", self)
             self.act_fit.setShortcut("Ctrl+0")
             self.act_fit.triggered.connect(self.fit_view)
+            self.act_png = QAction("그림 저장 (PNG)", self)
+            self.act_png.setShortcut("Ctrl+Shift+P")
+            self.act_png.setToolTip(
+                "지금 보이는 메쉬 그림을 PNG 로 저장합니다.\n"
+                "화면 크기와 무관하게 크게(기본 1700x900) 저장되므로\n"
+                "보고서·발표 자료에 바로 쓸 수 있습니다.")
+            self.act_png.triggered.connect(self.save_mesh_image)
 
             self.act_labels = QAction("값 말풍선", self)
             self.act_labels.setCheckable(True)
@@ -10285,6 +10333,8 @@ if _QT_AVAILABLE_EDIT:
             for act in (self.act_labels, self.act_nodes, self.act_equal,
                         self.act_only_sel):
                 tb.addAction(act)
+            tb.addSeparator()
+            tb.addAction(self.act_png)
 
             m = self.menuBar().addMenu("파일")
             for act in (self.act_open, self.act_new):
@@ -10292,6 +10342,8 @@ if _QT_AVAILABLE_EDIT:
             m.addSeparator()
             for act in (self.act_save, self.act_save_as):
                 m.addAction(act)
+            m.addSeparator()
+            m.addAction(self.act_png)
             m.addSeparator()
             act_quit = QAction("끝내기", self)
             act_quit.setShortcut("Ctrl+Q")
@@ -10694,6 +10746,32 @@ if _QT_AVAILABLE_EDIT:
             self.statusBar().showMessage(
                 "새 메쉬를 만들었습니다 (%s). 저장하면 .dat 파일이 됩니다."
                 % TEMPLATES[key][0])
+
+        def save_mesh_image(self, path=None):
+            """Save the mesh drawing as a PNG the user can open or print."""
+            if self.doc is None:
+                QMessageBox.information(self, "그림 저장",
+                                        "먼저 메쉬 .dat 파일을 여세요.")
+                return None
+            if not path:
+                if self.doc.path:
+                    base = os.path.splitext(os.path.basename(self.doc.path))[0]
+                else:
+                    base = "mesh"
+                start = os.path.join(self._last_dir or ".", base + ".png")
+                path, _ = QFileDialog.getSaveFileName(
+                    self, "메쉬 그림 저장", start,
+                    "PNG 그림 (*.png);;모든 파일 (*)")
+                if not path:
+                    return None
+                if not os.path.splitext(path)[1]:
+                    path += ".png"
+            if not self.canvas.save_mesh_png(path):
+                QMessageBox.critical(self, "그림 저장 실패",
+                                     "PNG 를 쓰지 못했습니다:\n%s" % path)
+                return None
+            self.statusBar().showMessage("그림 저장 완료: %s" % path)
+            return path
 
         def save(self):
             if self.doc is None:
@@ -11643,6 +11721,7 @@ try:
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
+        QFileDialog,
         QLabel,
         QMainWindow,
         QMessageBox,
@@ -11757,9 +11836,103 @@ if _QT_AVAILABLE_STUDIO:
             tb.addWidget(self.lb_link)
             tb.addSeparator()
 
+            tb.addSeparator()
+            self.act_export = QAction("결과 내보내기", self)
+            self.act_export.setShortcut(QKeySequence("Ctrl+E"))
+            self.act_export.setToolTip(
+                "계산 결과를 파일로 저장합니다.\n"
+                "· .res  : Optics.exe 원본 형식 그대로\n"
+                "· 수차값: TXT / CSV\n"
+                "· 컬럼 그림 / 메쉬 그림: PNG")
+            self.act_export.triggered.connect(self.export_results)
+            tb.addAction(self.act_export)
+
             act_about = QAction("정보", self)
             act_about.triggered.connect(self.about)
             tb.addAction(act_about)
+
+        def export_results(self):
+            """Save what the calc tab computed, in files the user can open.
+
+            Four artifacts, chosen by the extension the user types: ``.res``
+            (byte-identical to Optics.exe output), ``.txt`` / ``.csv`` for the
+            aberration values, ``.png`` for the column or mesh drawing.
+            """
+            f, _ = QFileDialog.getSaveFileName(
+                self, "결과 내보내기",
+                os.path.join(os.getcwd(), "optics_result"),
+                "OPTICS 결과 (*.res *.txt *.csv *.png);;"
+                "Optics .res (*.res);;수차값 TXT (*.txt);;"
+                "수차값 CSV (*.csv);;그림 PNG (*.png);;모든 파일 (*)")
+            if not f:
+                return None
+            ext = os.path.splitext(f)[1].lower()
+            try:
+                if ext == ".res":
+                    path = self._export_res(f)
+                elif ext == ".csv":
+                    path = self._export_aber(f, csv=True)
+                elif ext == ".png":
+                    path = self._export_png(f)
+                else:
+                    path = self._export_aber(f, csv=False)
+            except Exception as exc:
+                QMessageBox.critical(self, "내보내기 실패",
+                                     "%s\n\n%s" % (f, exc))
+                return None
+            if path:
+                self._say("내보내기 완료: %s" % path)
+            return path
+
+        def _export_res(self, path):
+            pass  # merged into this file
+            tr = getattr(self.gui, "tracer", None)
+            if tr is None:
+                QMessageBox.information(
+                    self, "내보내기", "계산 결과가 아직 없습니다.\n"
+                    "계산 탭에서 컬럼 계산을 먼저 실행하세요.")
+                return None
+            write_res(tr, path)
+            return path
+
+        def _export_aber(self, path, csv=False):
+            tbl = self.gui.aber_table
+            if tbl is None or tbl.rowCount() == 0:
+                QMessageBox.information(
+                    self, "내보내기", "수차값이 아직 없습니다.\n"
+                    "계산 탭에서 컬럼 계산을 먼저 실행하세요.")
+                return None
+            sep = "," if csv else "\t"
+            lines = []
+            for r in range(tbl.rowCount()):
+                cells = []
+                for c in range(tbl.columnCount()):
+                    it = tbl.item(r, c)
+                    cells.append("" if it is None else it.text())
+                lines.append(sep.join(cells))
+            with open(path, "w", encoding="utf-8-sig" if csv else "utf-8",
+                      newline="") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return path
+
+        def _export_png(self, path):
+            pass  # merged into this file
+            tr = getattr(self.gui, "tracer", None)
+            dat = self.gui.col_row.path()
+            if tr is not None and dat:
+                model = build_model(tr, dat)
+                render_png(model, path)
+                return path
+            pm = None
+            if self.gui.p_col is not None:
+                pm = self.gui.p_col.grab()
+            if pm is None or pm.isNull():
+                QMessageBox.information(
+                    self, "내보내기", "컬럼 그림이 아직 없습니다.\n"
+                    "계산 탭에서 컬럼 계산을 먼저 실행하세요.")
+                return None
+            pm.save(path, "PNG")
+            return path
 
         def about(self):
             QMessageBox.information(

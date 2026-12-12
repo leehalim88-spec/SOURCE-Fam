@@ -42,6 +42,7 @@ try:
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
+        QFileDialog,
         QLabel,
         QMainWindow,
         QMessageBox,
@@ -158,9 +159,103 @@ if _QT_AVAILABLE:
             tb.addWidget(self.lb_link)
             tb.addSeparator()
 
+            tb.addSeparator()
+            self.act_export = QAction("결과 내보내기", self)
+            self.act_export.setShortcut(QKeySequence("Ctrl+E"))
+            self.act_export.setToolTip(
+                "계산 결과를 파일로 저장합니다.\n"
+                "· .res  : Optics.exe 원본 형식 그대로\n"
+                "· 수차값: TXT / CSV\n"
+                "· 컬럼 그림 / 메쉬 그림: PNG")
+            self.act_export.triggered.connect(self.export_results)
+            tb.addAction(self.act_export)
+
             act_about = QAction("정보", self)
             act_about.triggered.connect(self.about)
             tb.addAction(act_about)
+
+        def export_results(self):
+            """Save what the calc tab computed, in files the user can open.
+
+            Four artifacts, chosen by the extension the user types: ``.res``
+            (byte-identical to Optics.exe output), ``.txt`` / ``.csv`` for the
+            aberration values, ``.png`` for the column or mesh drawing.
+            """
+            f, _ = QFileDialog.getSaveFileName(
+                self, "결과 내보내기",
+                os.path.join(os.getcwd(), "optics_result"),
+                "OPTICS 결과 (*.res *.txt *.csv *.png);;"
+                "Optics .res (*.res);;수차값 TXT (*.txt);;"
+                "수차값 CSV (*.csv);;그림 PNG (*.png);;모든 파일 (*)")
+            if not f:
+                return None
+            ext = os.path.splitext(f)[1].lower()
+            try:
+                if ext == ".res":
+                    path = self._export_res(f)
+                elif ext == ".csv":
+                    path = self._export_aber(f, csv=True)
+                elif ext == ".png":
+                    path = self._export_png(f)
+                else:
+                    path = self._export_aber(f, csv=False)
+            except Exception as exc:
+                QMessageBox.critical(self, "내보내기 실패",
+                                     "%s\n\n%s" % (f, exc))
+                return None
+            if path:
+                self._say("내보내기 완료: %s" % path)
+            return path
+
+        def _export_res(self, path):
+            import optics_res
+            tr = getattr(self.gui, "tracer", None)
+            if tr is None:
+                QMessageBox.information(
+                    self, "내보내기", "계산 결과가 아직 없습니다.\n"
+                    "계산 탭에서 컬럼 계산을 먼저 실행하세요.")
+                return None
+            optics_res.write_res(tr, path)
+            return path
+
+        def _export_aber(self, path, csv=False):
+            tbl = self.gui.aber_table
+            if tbl is None or tbl.rowCount() == 0:
+                QMessageBox.information(
+                    self, "내보내기", "수차값이 아직 없습니다.\n"
+                    "계산 탭에서 컬럼 계산을 먼저 실행하세요.")
+                return None
+            sep = "," if csv else "\t"
+            lines = []
+            for r in range(tbl.rowCount()):
+                cells = []
+                for c in range(tbl.columnCount()):
+                    it = tbl.item(r, c)
+                    cells.append("" if it is None else it.text())
+                lines.append(sep.join(cells))
+            with open(path, "w", encoding="utf-8-sig" if csv else "utf-8",
+                      newline="") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return path
+
+        def _export_png(self, path):
+            import optics_layout
+            tr = getattr(self.gui, "tracer", None)
+            dat = self.gui.col_row.path()
+            if tr is not None and dat:
+                model = optics_layout.build_model(tr, dat)
+                optics_layout.render_png(model, path)
+                return path
+            pm = None
+            if self.gui.p_col is not None:
+                pm = self.gui.p_col.grab()
+            if pm is None or pm.isNull():
+                QMessageBox.information(
+                    self, "내보내기", "컬럼 그림이 아직 없습니다.\n"
+                    "계산 탭에서 컬럼 계산을 먼저 실행하세요.")
+                return None
+            pm.save(path, "PNG")
+            return path
 
         def about(self):
             QMessageBox.information(
