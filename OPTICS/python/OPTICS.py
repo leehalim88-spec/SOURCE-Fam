@@ -10599,9 +10599,30 @@ if _QT_AVAILABLE_EDIT:
             self.tbl_comp.itemChanged.connect(self.on_comp_changed)
             self.tbl_comp.itemSelectionChanged.connect(self.on_comp_selected)
             lay.addWidget(self.tbl_comp)
+
+            row = QHBoxLayout()
+            self.bt_comp_add = QPushButton("행 추가", w)
+            self.bt_comp_add.setToolTip(
+                "선택한 행과 같은 블록에 구성요소 사각형을 하나 더 만듭니다.\n"
+                "새 행은 선택한 행의 번호를 그대로 복사하므로, 만든 뒤\n"
+                "열/행 시작·끝 값을 고쳐 원하는 영역을 지정하세요.")
+            self.bt_comp_add.clicked.connect(self.add_comp_row)
+            self.bt_comp_del = QPushButton("행 삭제", w)
+            self.bt_comp_del.setToolTip(
+                "선택한 구성요소 사각형을 삭제합니다 (실행 취소 가능).")
+            self.bt_comp_del.clicked.connect(self.del_comp_row)
+            row.addWidget(self.bt_comp_add)
+            row.addWidget(self.bt_comp_del)
+            row.addStretch(1)
+            lay.addLayout(row)
+
             hint = QLabel(
-                "구성요소(폴피스/코일) 사각형을 노드 번호로 지정합니다.  값(par)은 "
-                "재질 상수이며 폴피스 1000, 코일 1000000 처럼 씁니다.", w)
+                "구성요소(폴피스/코일) 사각형을 노드 번호로 지정합니다.\n"
+                "· 블록 1 = 폴피스(polepiece), 블록 2 = 코일(coil) 영역입니다.\n"
+                "· 값(par): 폴피스는 투자율 상수(보통 1000), 코일은 전류값(예 27, 33)이며\n"
+                "  코일 값의 부호가 자계 방향을 정합니다.\n"
+                "· 사각형은 격자 노드를 '이름'으로 가리키므로, 왼쪽 그림에서 그 노드를\n"
+                "  드래그하면 사각형도 같이 따라 움직입니다.", w)
             hint.setWordWrap(True)
             lay.addWidget(hint)
             return w
@@ -11448,6 +11469,81 @@ if _QT_AVAILABLE_EDIT:
 
         def on_comp_selected(self):
             pass
+
+        def _comp_entries(self):
+            """Component rows in table order, as ``(post_index, row, sec)``.
+
+            ``tbl_comp`` is filled block by block straight from ``doc.post``, so
+            table row *n* is the *n*-th ``("row", ...)`` entry of ``post``.
+            """
+            d = self.doc
+            out = []
+            if d is None:
+                return out
+            for k, entry in enumerate(d.post):
+                if entry[0] == "row":
+                    out.append((k, entry[1], entry[2]))
+            return out
+
+        def add_comp_row(self):
+            """Duplicate the selected component rectangle (undoable)."""
+            d = self.doc
+            if d is None:
+                return
+            entries = self._comp_entries()
+            if not entries:
+                QMessageBox.information(
+                    self, "행 추가",
+                    "이 메쉬에는 구성요소 블록이 없습니다.\n"
+                    "블록은 .dat 파일의 표 아래쪽에 직접 추가해야 합니다.")
+                return
+            n = self.tbl_comp.currentRow()
+            if not (0 <= n < len(entries)):
+                n = len(entries) - 1
+            k, src, sec = entries[n]
+            self.push_undo("구성요소 행 추가")
+            new = Row()
+            new.cells = list(src.cells)
+            new.ends = list(src.ends)
+            new.dirty = True
+            try:
+                at = sec.rows.index(src) + 1
+            except ValueError:                       # pragma: no cover
+                at = len(sec.rows)
+            sec.rows.insert(at, new)
+            d.post.insert(k + 1, ("row", new, sec))
+            d.dirty = True
+            self.refresh_all()
+            self.tbl_comp.selectRow(n + 1)
+            self.statusBar().showMessage(
+                "구성요소 행을 추가했습니다. 열/행 시작·끝 값을 고치세요.")
+
+        def del_comp_row(self):
+            """Delete the selected component rectangle (undoable)."""
+            d = self.doc
+            if d is None:
+                return
+            entries = self._comp_entries()
+            n = self.tbl_comp.currentRow()
+            if not (0 <= n < len(entries)):
+                QMessageBox.information(self, "행 삭제",
+                                        "삭제할 행을 먼저 선택하세요.")
+                return
+            k, row, sec = entries[n]
+            left = sum(len(s.rows) for s in d.sections) - 1
+            if left < 0:
+                return
+            self.push_undo("구성요소 행 삭제")
+            try:
+                sec.rows.remove(row)
+            except ValueError:                       # pragma: no cover
+                pass
+            d.post.pop(k)
+            d.dirty = True
+            self.refresh_all()
+            if self.tbl_comp.rowCount():
+                self.tbl_comp.selectRow(min(n, self.tbl_comp.rowCount() - 1))
+            self.statusBar().showMessage("구성요소 행을 삭제했습니다.")
 
 # --- CLI commands -----------------------------------------------------
 def _cmd_check(path):
