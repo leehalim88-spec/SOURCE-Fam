@@ -9462,6 +9462,7 @@ if _QT_AVAILABLE_EDIT:
         ("auto", "자동: 점=그 점만, 선=그 선 전체"),
         ("line", "선 단위: z선 + r선 동시"),
         ("node", "점 하나만 (Shift=축 고정)"),
+        ("comp", "폴피스/코일 경계: 사각형 테두리를 끌기"),
     )
 
     def _poly_hit(px, py, pts):
@@ -9528,6 +9529,7 @@ if _QT_AVAILABLE_EDIT:
             self.center = None          # (z, r) at the widget centre
             self._drag = None           # see mousePressEvent
             self._pan = None            # (px, py, center)
+            self._hover_comp = None     # (post index, edge) under the cursor
             self._hover = None
             self.drop_hint = None       # set while a .dat is dragged over
 
@@ -9630,6 +9632,12 @@ if _QT_AVAILABLE_EDIT:
 
         def set_drag_mode(self, mode):
             self.drag_mode = mode
+            # 다른 모드로 갈 때 이전 모드의 강조 표시가 남지 않게 지운다
+            self._hover = None
+            self._hover_comp = None
+            self._drag = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
 
         # -- geometry ------------------------------------------------------
         def _margin(self):
@@ -9736,6 +9744,93 @@ if _QT_AVAILABLE_EDIT:
             return bkind
 
         # -- mouse ---------------------------------------------------------
+        def _comp_edge_at(self, px, py, tol=9.0):
+            """Which polepiece/coil rectangle edge is under the cursor.
+
+            Returns ``(post_index, "col", j)`` when a *vertical* edge is hit
+            (that edge lies on z line *j*), ``(post_index, "row", i)`` for a
+            *horizontal* edge (r line *i*), else ``None``.
+
+            Dragging such an edge moves the mesh line it lies on, so the
+            component boundary follows the mouse.  Components address mesh
+            lines by node number, and a drag never renumbers anything, so every
+            other rectangle sharing that line moves with it -- which is exactly
+            what "the polepiece boundary is this mesh line" means.
+            """
+            d = self.doc
+            if not d:
+                return None
+            best = None
+            for k, entry in enumerate(d.post):
+                if entry[0] != "row":
+                    continue
+                row = entry[1]
+                j1 = self._col_pos(row.as_int(0))
+                j2 = self._col_pos(row.as_int(1))
+                i1 = self._row_pos(row.as_int(2))
+                i2 = self._row_pos(row.as_int(3))
+                if None in (j1, j2, i1, i2):
+                    continue
+                ia, ib = min(i1, i2), max(i1, i2)
+                ja, jb = min(j1, j2), max(j1, j2)
+                for jj in (j1, j2):
+                    pts = [self.to_px(d.z(ii, jj), d.r(ii, jj))
+                           for ii in range(ia, ib + 1)]
+                    if len(pts) < 2:
+                        continue
+                    dd, _x = _poly_hit(px, py, pts)
+                    if dd <= tol and (best is None or dd < best[0]):
+                        best = (dd, k, "col", jj)
+                for ii in (i1, i2):
+                    pts = [self.to_px(d.z(ii, jj), d.r(ii, jj))
+                           for jj in range(ja, jb + 1)]
+                    if len(pts) < 2:
+                        continue
+                    dd, _x = _poly_hit(px, py, pts)
+                    if dd <= tol and (best is None or dd < best[0]):
+                        best = (dd, k, "row", ii)
+            if best is None:
+                return None
+            return (best[1], best[2], best[3])
+
+        def _press_comp(self, px, py):
+            """Grab a component edge and turn it into a mesh-line drag."""
+            d = self.doc
+            ce = self._comp_edge_at(px, py)
+            if ce is None:
+                self._hover = None
+                self._hover_comp = None
+                self.update()
+                return
+            k, kind, idx = ce
+            base_z = [[d.z(i, j) for j in range(d.n_cols)]
+                      for i in range(d.n_rows)]
+            base_r = [[d.r(i, j) for j in range(d.n_cols)]
+                      for i in range(d.n_rows)]
+            if kind == "col":
+                i_, j_ = self.sel[0], idx
+                self.selection = {(i, j_) for i in range(d.n_rows)}
+            else:
+                i_, j_ = idx, self.sel[1]
+                self.selection = {(i_, j) for j in range(d.n_cols)}
+            self.sel = (i_, j_)
+            self._hover_comp = (k, kind, idx)
+            self.nodeSelected.emit(i_, j_)
+            self.selectionChanged.emit()
+            self._drag = {
+                "kind": kind,
+                "i": i_, "j": j_,
+                "px": px, "py": py,
+                "base_z": base_z, "base_r": base_r,
+                "moved": False, "group": [],
+                "z0": base_z[i_][j_], "r0": base_r[i_][j_],
+                "comp": k,
+            }
+            self.setCursor(Qt.CursorShape.SizeHorCursor if kind == "col"
+                           else Qt.CursorShape.SizeVerCursor)
+            self.dragStarted.emit()
+            self.update()
+
         def mousePressEvent(self, ev):
             if self.doc is None:
                 return
@@ -9746,6 +9841,9 @@ if _QT_AVAILABLE_EDIT:
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 return
             if btn != Qt.MouseButton.LeftButton:
+                return
+            if self.drag_mode == "comp":
+                self._press_comp(px, py)
                 return
             hit = self._pick(px, py)
             if hit is None:
@@ -9866,6 +9964,20 @@ if _QT_AVAILABLE_EDIT:
                 self.update()
                 return
             if self._drag is None:
+                if self.doc is not None and self.drag_mode == "comp":
+                    # 컴포넌트 경계 모드: 사각형 테두리만 집는다
+                    ce = self._comp_edge_at(px, py)
+                    if ce != self._hover_comp:
+                        self._hover_comp = ce
+                        self._hover = None
+                        if ce is None:
+                            self.setCursor(Qt.CursorShape.ArrowCursor)
+                        elif ce[1] == "col":
+                            self.setCursor(Qt.CursorShape.SizeHorCursor)
+                        else:
+                            self.setCursor(Qt.CursorShape.SizeVerCursor)
+                        self.update()
+                    return
                 if self.doc is not None:
                     hit = self._pick(px, py)
                     if hit != self._hover:
@@ -10035,8 +10147,20 @@ if _QT_AVAILABLE_EDIT:
                 p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
 
             # component rectangles (node index space -> data space)
+            # A rectangle is picked by the *mesh line* it lies on, so the edge
+            # under the cursor (or being dragged) is drawn on top in orange.
+            post_of = {}
+            for k, entry in enumerate(d.post):
+                if entry[0] == "row":
+                    post_of[id(entry[1])] = k
+            hl = self._hover_comp
+            if self._drag is not None and self._drag.get("comp") is not None:
+                hl = (self._drag["comp"], self._drag["kind"],
+                      self._drag["j"] if self._drag["kind"] == "col"
+                      else self._drag["i"])
             p.setBrush(QBrush(QColor(PAL["comp"])))
             p.setPen(QPen(QColor(PAL["comp_edge"]), 1.0))
+            edges = []
             for sec in d.sections:
                 for row in sec.rows:
                     ja, jb = row.as_int(0), row.as_int(1)
@@ -10052,6 +10176,22 @@ if _QT_AVAILABLE_EDIT:
                     pa = self.to_px(min(za, zb), max(ra, rb))
                     pb = self.to_px(max(za, zb), min(ra, rb))
                     p.drawRect(QRectF(pa, pb).normalized())
+                    if hl is not None and post_of.get(id(row)) == hl[0]:
+                        edges.append((row, i1, i2, j1, j2, hl[1], hl[2]))
+            for (row, i1, i2, j1, j2, kind, idx) in edges:
+                pen = QPen(QColor(PAL["sel"]), 2.4)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                if kind == "col":
+                    jj = j1 if self._col_pos(row.as_int(0)) == idx else j2
+                    pts = [self.to_px(d.z(ii, jj), d.r(ii, jj))
+                           for ii in range(min(i1, i2), max(i1, i2) + 1)]
+                else:
+                    ii = i1 if self._row_pos(row.as_int(2)) == idx else i2
+                    pts = [self.to_px(d.z(ii, jj), d.r(ii, jj))
+                           for jj in range(min(j1, j2), max(j1, j2) + 1)]
+                if len(pts) >= 2:
+                    p.drawPolyline(QPolygonF(pts))
 
             # mesh lines
             p.setBrush(Qt.BrushStyle.NoBrush)
