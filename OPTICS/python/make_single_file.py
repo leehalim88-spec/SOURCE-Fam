@@ -53,16 +53,18 @@ MODULES = [
     "optics_layout",
     "optics_gui",
     "optics_meshedit",
+    "optics_coledit",
     "optics_studio",
 ]
 
-SIBLING = r"optics_(?:fem|com|trace|aberr|res|layout|gui|meshedit|studio)"
+SIBLING = r"optics_(?:fem|com|trace|aberr|res|layout|gui|meshedit|coledit|studio)"
 
 MAIN_RENAME = {
     "optics_res": "main_res",
     "optics_layout": "main_layout",
     "optics_gui": "main_gui",
     "optics_meshedit": "main_meshedit",
+    "optics_coledit": "main_coledit",
     "optics_studio": "main_studio",
 }
 
@@ -72,6 +74,7 @@ MAIN_RENAME = {
 # private names instead of silently overwriting one another.
 MESHEDIT_QT_FLAG = ("_QT_AVAILABLE_EDIT", "_QT_IMPORT_ERROR_EDIT")
 STUDIO_QT_FLAG = ("_QT_AVAILABLE_STUDIO", "_QT_IMPORT_ERROR_STUDIO")
+COLEDIT_QT_FLAG = ("_QT_AVAILABLE_COLEDIT", "_QT_IMPORT_ERROR_COLEDIT")
 
 # the guarded engine import in optics_gui.py; in the merged file the engine is
 # this very module, so the guard turns into plain markers.
@@ -395,6 +398,9 @@ def strip_module(mname, text):
     elif mname == "optics_studio":
         text = sub_code(r"\b_QT_AVAILABLE\b", STUDIO_QT_FLAG[0], text)
         text = sub_code(r"\b_QT_IMPORT_ERROR\b", STUDIO_QT_FLAG[1], text)
+    elif mname == "optics_coledit":
+        text = sub_code(r"\b_QT_AVAILABLE\b", COLEDIT_QT_FLAG[0], text)
+        text = sub_code(r"\b_QT_IMPORT_ERROR\b", COLEDIT_QT_FLAG[1], text)
 
     # `from __future__` may only appear once, at the top of the merged file
     text = sub_code(r"^from __future__ import annotations[ \t]*\n", "", text)
@@ -424,6 +430,10 @@ def strip_module(mname, text):
                     MESHEDIT_QT_FLAG[0], text)
     text = sub_code(r"\boptics_meshedit\._QT_IMPORT_ERROR\b",
                     MESHEDIT_QT_FLAG[1], text)
+    text = sub_code(r"\boptics_coledit\._QT_AVAILABLE\b",
+                    COLEDIT_QT_FLAG[0], text)
+    text = sub_code(r"\boptics_coledit\._QT_IMPORT_ERROR\b",
+                    COLEDIT_QT_FLAG[1], text)
 
     # module-qualified calls -> bare names
     text = sub_code(r"\b" + SIBLING + r"\.(\w+)", r"\1", text)

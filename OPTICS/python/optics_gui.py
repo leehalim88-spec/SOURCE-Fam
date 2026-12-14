@@ -382,6 +382,8 @@ class MainWindow(QMainWindow):
     # 통합 창(optics_studio)이 메쉬 편집 탭을 열 때 쓰는 훅.
     # 값이 None 이면 메쉬 편집기를 별도 창으로 띄운다.
     _mesh_host = None
+    # 통합 창이 컬럼 .DAT 편집 탭을 열 때 쓰는 훅 (같은 방식).
+    _col_host = None
 
     def __init__(self):
         super().__init__()
@@ -488,6 +490,13 @@ class MainWindow(QMainWindow):
         self.ab_btn.setEnabled(False)
         self.ab_btn.clicked.connect(self.show_aber)
         row.addWidget(self.ab_btn)
+        self.edit_col_btn = QPushButton(".DAT 편집")
+        self.edit_col_btn.setToolTip(
+            "지금 고른 컬럼 .DAT 을 프로그램 안에서 직접 고칩니다.\n"
+            "Object Plane, Beam Voltage, 렌즈 위치·세기 등을 표에서 바꾸고,\n"
+            "'저장 후 계산'(F5) 으로 바로 다시 돌릴 수 있습니다.")
+        self.edit_col_btn.clicked.connect(self.edit_column)
+        row.addWidget(self.edit_col_btn)
         l2.addLayout(row)
 
         # ---- beam trajectory toggle (Column tab overlay) ------------------
@@ -682,6 +691,53 @@ class MainWindow(QMainWindow):
         win = optics_meshedit.MeshEditorWindow(os.path.abspath(path))
         win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         win.show()
+
+    # -- stage 2 : edit the column .DAT in place ---------------------------
+    def edit_column(self):
+        """Open the current column .DAT in the column editor.
+
+        Like :meth:`edit_mesh`: in the unified studio ``_col_host`` is set and
+        the file opens in its own tab; standalone it becomes a separate window.
+        """
+        host = MainWindow._col_host
+        path = self.col_row.path()
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "편집할 컬럼 .DAT 선택", "",
+                "Column files (*.DAT *.dat);;All (*)")
+            if not path:
+                return
+            self.col_row.set_path(path)
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "컬럼 편집",
+                                "컬럼 파일을 찾을 수 없습니다.\n%s" % path)
+            return
+        if host is not None:
+            host.open_column_editor(os.path.abspath(path))
+            return
+        try:
+            import optics_coledit
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "컬럼 편집",
+                "optics_coledit.py 를 불러오지 못했습니다.\n\n%s" % exc)
+            return
+        if not optics_coledit._QT_AVAILABLE:
+            QMessageBox.critical(self, "컬럼 편집",
+                                 "PyQt6 가 필요합니다.\n%s"
+                                 % optics_coledit._QT_IMPORT_ERROR)
+            return
+        win = optics_coledit.ColumnEditorWindow(os.path.abspath(path))
+        win._run_host = self
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        win.show()
+
+    def run_column_again(self, path=None):
+        """Re-run the column calculation for *path* (used by the editor's F5)."""
+        if path:
+            self.col_row.set_path(path)
+        self.ab_btn.setEnabled(False)
+        self.run_column()
 
     def run_fem(self):
         path = self.mesh_row.path()

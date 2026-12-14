@@ -75,6 +75,7 @@ if _QT_AVAILABLE:
 
     import optics_gui
     import optics_meshedit
+    import optics_coledit
 
     class StudioWindow(QMainWindow):
         """The combined window: calculation tab + mesh editor tab.
@@ -92,16 +93,22 @@ if _QT_AVAILABLE:
 
             self.gui = optics_gui.MainWindow()
             self.mesh = optics_meshedit.MeshEditorWindow()
+            self.col = optics_coledit.ColumnEditorWindow()
 
-            # let the calculation pane route [메쉬 편집] into this window
+            # let the calculation pane route [메쉬 편집] / [.DAT 편집] here
             optics_gui.MainWindow._mesh_host = self
+            optics_gui.MainWindow._col_host = self
             self.mesh.meshSaved.connect(self.on_mesh_saved)
+            self.col.colSaved.connect(self.on_col_saved)
+            # the editor's F5 asks this window to re-run the trace
+            self.col._run_host = self
 
             self.tabs = QTabWidget(self)
             self.tabs.setTabsClosable(False)
             self.tabs.setDocumentMode(True)
             self.tabs.addTab(self.gui, "① 계산")
             self.tabs.addTab(self.mesh, "② 메쉬 편집")
+            self.tabs.addTab(self.col, "③ 컬럼 .DAT")
             self.tabs.currentChanged.connect(self.on_tab_changed)
             self.setCentralWidget(self.tabs)
 
@@ -271,6 +278,9 @@ if _QT_AVAILABLE:
             if idx == 1:
                 self._say("메쉬 편집: 점을 끌거나 표의 숫자를 고치세요.  "
                           "저장하면 계산 탭의 필드가 자동으로 무효화됩니다.")
+            elif idx == 2:
+                self._say("컬럼 .DAT 편집: 표에서 값을 고치고 [저장 후 계산](F5) "
+                          "을 누르면 바로 다시 돌립니다.")
             else:
                 self._say("계산: [Run Everything] 이 가장 빠릅니다 (.DAT 하나만 고르면 됨).")
 
@@ -288,6 +298,41 @@ if _QT_AVAILABLE:
                           % os.path.basename(path))
                 return True
             return False
+
+        def open_column_editor(self, path):
+            """Show *path* in the column .DAT tab (from the calculation pane)."""
+            if not path or not os.path.isfile(path):
+                return False
+            self.tabs.setCurrentIndex(2)
+            self.col.open_file(path)
+            d = self.col.doc
+            if d is not None and same_path(d.path, path):
+                self.lb_link.setText(" 연동: %s" % os.path.basename(path))
+                self._say("컬럼 편집 탭에서 열었습니다: %s"
+                          % os.path.basename(path))
+                return True
+            return False
+
+        def on_col_saved(self, path):
+            """A column .DAT was written: re-run the trace if it is the one run."""
+            path = os.path.abspath(str(path))
+            cur = self.gui.col_row.path()
+            if cur and same_path(cur, path):
+                self.gui.say("컬럼 .DAT 저장됨: %s" % os.path.basename(path))
+            else:
+                # the saved file is not the one the calc tab points at yet
+                self.gui.col_row.set_path(path)
+                self.gui.say("계산 탭의 컬럼 .DAT 을 방금 저장한 파일로 바꿨습니다: %s"
+                             % os.path.basename(path))
+
+        def run_column_again(self, path=None):
+            """Re-run the trace (called by the editor's F5)."""
+            if path:
+                self.gui.col_row.set_path(path)
+            self.tabs.setCurrentIndex(0)
+            self.gui.ab_btn.setEnabled(False)
+            QTimer.singleShot(0, self.gui.run_column)
+            return True
 
         def open_any(self, path):
             """Command line / drag & drop: decide which tab should take it.
