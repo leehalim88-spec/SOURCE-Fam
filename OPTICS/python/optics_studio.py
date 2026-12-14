@@ -281,6 +281,11 @@ if _QT_AVAILABLE:
             elif idx == 2:
                 self._say("컬럼 .DAT 편집: 표에서 값을 고치고 [저장 후 계산](F5) "
                           "을 누르면 바로 다시 돌립니다.")
+                # ③ 탭을 처음 열면 ① 계산 탭이 가리키는 .DAT 을 자동으로 연다
+                if self.col.doc is None:
+                    p = self.gui.col_row.path()
+                    if p and os.path.isfile(p):
+                        self.open_column_editor(os.path.abspath(p))
             else:
                 self._say("계산: [Run Everything] 이 가장 빠릅니다 (.DAT 하나만 고르면 됨).")
 

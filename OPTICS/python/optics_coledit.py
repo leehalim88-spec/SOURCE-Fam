@@ -435,6 +435,8 @@ if _QT_AVAILABLE:
             self.doc = None
             self._block = False
             self._last_dir = ""
+            self.lb_file = QLabel("열린 파일 없음", self)
+            self.lb_file.setStyleSheet("color:#555; padding-left:10px;")
 
             self.tabs = QTabWidget(self)
             self.tabs.addTab(self._build_scalar_tab(), "기본 설정")
@@ -446,6 +448,8 @@ if _QT_AVAILABLE:
             self._build_actions()
             if path:
                 self.open_file(path)
+            else:
+                self._refresh_all()
 
         # -- construction ---------------------------------------------------
         def _build_scalar_tab(self):
@@ -544,13 +548,19 @@ if _QT_AVAILABLE:
             self.act_run.setToolTip(
                 "지금 고친 내용을 저장하고, 곧바로 컬럼 계산을 다시 돌립니다.")
             self.act_run.triggered.connect(self.save_and_run)
-            for a in (self.act_open, self.act_save, self.act_save_as):
+            self.act_take = QAction("계산 탭 .DAT 불러오기", self)
+            self.act_take.setToolTip(
+                "① 계산 탭에서 이미 고른 컬럼 .DAT 을 그대로 이 편집기로 엽니다.")
+            self.act_take.triggered.connect(self.open_from_host)
+            for a in (self.act_open, self.act_take, self.act_save, self.act_save_as):
                 tb.addAction(a)
             tb.addSeparator()
             tb.addAction(self.act_run)
+            tb.addSeparator()
+            tb.addWidget(self.lb_file)
 
             m = self.menuBar().addMenu("파일")
-            for a in (self.act_open, self.act_save, self.act_save_as):
+            for a in (self.act_open, self.act_take, self.act_save, self.act_save_as):
                 m.addAction(a)
             m.addSeparator()
             m.addAction(self.act_run)
@@ -576,17 +586,56 @@ if _QT_AVAILABLE:
             self.statusBar().showMessage("열었습니다: %s" % path)
             return True
 
+        def open_from_host(self):
+            """Load the ``.DAT`` the calculation tab is already pointing at."""
+            host = self._run_host
+            path = ""
+            if host is not None:
+                src = getattr(host, "gui", host)
+                row = getattr(src, "col_row", None)
+                if row is not None:
+                    path = row.path()
+            if not path:
+                QMessageBox.information(
+                    self, "컬럼 .DAT 불러오기",
+                    "① 계산 탭에서 컬럼 .DAT 을 먼저 고르세요.\n"
+                    "또는 [열기] 로 파일을 직접 선택하세요.")
+                return False
+            if not os.path.isfile(path):
+                QMessageBox.warning(self, "컬럼 .DAT 불러오기",
+                                    "파일을 찾을 수 없습니다.\n%s" % path)
+                return False
+            return self.open_file(path)
+
         def _refresh_all(self):
             self.fill_scalars()
             self.fill_lens()
             self.fill_raw()
+            self._update_file_label()
+
+        def _update_file_label(self):
+            d = self.doc
+            if d is None or not d.path:
+                self.lb_file.setText("열린 파일 없음  -  [열기] 또는 "
+                                     "[계산 탭 .DAT 불러오기]")
+                return
+            self.lb_file.setText("%s   (%d줄)"
+                                 % (os.path.basename(d.path), len(d.rows)))
 
         def fill_scalars(self):
             d = self.doc
             self._block = True
             try:
+                self.tbl_scalar.clearSpans()
                 if d is None:
-                    self.tbl_scalar.setRowCount(0)
+                    self.tbl_scalar.setRowCount(1)
+                    it = QTableWidgetItem(
+                        "아직 컬럼 .DAT 을 열지 않았습니다.  "
+                        "[열기](Ctrl+O) 또는 [계산 탭 .DAT 불러오기] 를 누르세요.")
+                    it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    it.setForeground(Qt.GlobalColor.darkGray)
+                    self.tbl_scalar.setItem(0, 0, it)
+                    self.tbl_scalar.setSpan(0, 0, 1, 3)
                     return
                 self.tbl_scalar.setRowCount(len(SCALARS))
                 for n, (kw, label, _kind, note) in enumerate(SCALARS):
@@ -609,8 +658,15 @@ if _QT_AVAILABLE:
             self._block = True
             try:
                 if d is None:
-                    self.tbl_lens.setRowCount(0)
                     self.tbl_lens.setColumnCount(1)
+                    self.tbl_lens.setHorizontalHeaderLabels(["안내"])
+                    self.tbl_lens.setRowCount(1)
+                    it = QTableWidgetItem(
+                        "아직 컬럼 .DAT 을 열지 않았습니다.  "
+                        "[열기] 또는 [계산 탭 .DAT 불러오기] 를 누르세요.")
+                    it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    it.setForeground(Qt.GlobalColor.darkGray)
+                    self.tbl_lens.setItem(0, 0, it)
                     return
                 kw = self.cb_lens.currentData()
                 cols = ["사용"]
@@ -641,11 +697,21 @@ if _QT_AVAILABLE:
                 self._block = False
 
         def fill_raw(self):
-            if self.doc is not None:
-                self.raw_view.setPlainText(self.doc.text())
+            if self.doc is None:
+                self.raw_view.setReadOnly(True)
+                self.raw_view.setPlainText(
+                    "아직 컬럼 .DAT 을 열지 않았습니다.\n\n"
+                    "  [열기] (Ctrl+O)          : 컬럼 .DAT 을 직접 고릅니다\n"
+                    "  [계산 탭 .DAT 불러오기]   : ① 계산 탭에서 이미 고른 .DAT 을 엽니다\n\n"
+                    "파일을 열면 이 칸에 원본 텍스트가 그대로 표시됩니다.")
+                return
+            self.raw_view.setReadOnly(False)
+            self.raw_view.setPlainText(self.doc.text())
 
         def on_tab_changed(self, idx):
             if self.doc is None:
+                # no file yet: keep the "how to start" text on every tab
+                self._refresh_all()
                 return
             if idx == 2:
                 self.fill_raw()
@@ -793,7 +859,7 @@ if _QT_AVAILABLE:
                 return False
             if not self.save():
                 return False
-            host = ColumnEditorWindow._run_host
+            host = self._run_host
             if host is not None:
                 try:
                     host.run_column_again(self.doc.path)
