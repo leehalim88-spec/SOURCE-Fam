@@ -539,6 +539,93 @@ class MainWindow(QMainWindow):
         return w
 
     # -- right panel --------------------------------------------------------
+    def _build_column_tab(self):
+        """Column tab: the diagram plus a magnification bar.
+
+        The column is always drawn at true scale, so the aperture hole
+        (tens of micrometres on a 400 mm column) is a fraction of a pixel.
+        The bar magnifies the view so the hole can actually be seen.
+        """
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(4, 2, 4, 0)
+        bar.addWidget(QLabel("확대"))
+        self.zoom_out_btn = QPushButton("-")
+        self.zoom_out_btn.setFixedWidth(28)
+        self.zoom_out_btn.setToolTip("축소 (1x 까지)")
+        self.zoom_out_btn.clicked.connect(self.zoom_out_column)
+        bar.addWidget(self.zoom_out_btn)
+
+        self.zoom_lb = QLabel("x1")
+        self.zoom_lb.setMinimumWidth(64)
+        self.zoom_lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bar.addWidget(self.zoom_lb)
+
+        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn.setFixedWidth(28)
+        self.zoom_in_btn.setToolTip("확대 (2배씩).  어퍼쳐 구멍은 x200 근처에서 보입니다.")
+        self.zoom_in_btn.clicked.connect(self.zoom_in_column)
+        bar.addWidget(self.zoom_in_btn)
+
+        self.zoom_ap_btn = QPushButton("어퍼쳐 확대")
+        self.zoom_ap_btn.setToolTip(
+            "어퍼쳐 평면을 중심으로 x200 확대합니다.\n"
+            "실제 축척 그대로 그리기 때문에 30 um 구멍은 이 확대에서만 보입니다.")
+        self.zoom_ap_btn.clicked.connect(self.zoom_to_aperture)
+        bar.addWidget(self.zoom_ap_btn)
+
+        self.zoom_rst_btn = QPushButton("전체 보기")
+        self.zoom_rst_btn.setToolTip("확대를 풀고 컬럼 전체를 봅니다 (x1).")
+        self.zoom_rst_btn.clicked.connect(self.zoom_reset_column)
+        bar.addWidget(self.zoom_rst_btn)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        lay.addWidget(self.p_col, 1)
+        return w
+
+    def _apply_zoom(self, fn, *args):
+        if self.p_col is None or not hasattr(self.p_col, "set_zoom"):
+            return
+        try:
+            z = fn(*args)
+        except Exception as exc:
+            self.say("zoom: %s" % exc)
+            return
+        self._update_zoom_label()
+        ap = None
+        try:
+            ap = self.p_col.model.plane("aperture")
+        except Exception:
+            pass
+        msg = "확대 x%.0f" % z
+        if ap is not None and getattr(ap, "ap_dia", 0):
+            msg += "  (어퍼쳐 %.1f um" % (ap.ap_dia * 1000.0)
+            px = ap.ap_dia * 1000.0 * getattr(self.p_col, "zoom", 1.0)
+            msg += " -> 화면 %.1f px)" % px
+        self.say(msg)
+
+    def _update_zoom_label(self):
+        z = getattr(self.p_col, "zoom", 1.0) or 1.0
+        self.zoom_lb.setText("x%.0f" % z)
+
+    def zoom_in_column(self):
+        self._apply_zoom(self.p_col.zoom_in)
+
+    def zoom_out_column(self):
+        self._apply_zoom(self.p_col.zoom_out)
+
+    def zoom_to_aperture(self):
+        self._apply_zoom(self.p_col.focus_aperture)
+
+    def zoom_reset_column(self):
+        self._apply_zoom(self.p_col.reset_zoom)
+
+    # -- right panel --------------------------------------------------------
     def _build_right(self):
         self.tabs = QTabWidget()
 
@@ -551,7 +638,7 @@ class MainWindow(QMainWindow):
         # column cross-section ("Column Configuration" in the original)
         self.p_col = (optics_layout.ColumnDiagram()
                       if optics_layout is not None else QLabel("layout module missing"))
-        self.tabs.addTab(self.p_col, "Column")
+        self.tabs.addTab(self._build_column_tab(), "Column")
 
         # 3rd-order aberrations (UpTo3rdOrderClick)
         self.aber_table = QTableWidget(0, 2)

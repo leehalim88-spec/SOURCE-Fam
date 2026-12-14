@@ -81,13 +81,16 @@ _COMPONENTS = (
 class Plane:
     """A plane drawn across the column axis."""
 
-    __slots__ = ("kind", "z", "label", "value")
+    __slots__ = ("kind", "z", "label", "value", "ap_dia")
 
-    def __init__(self, kind, z, label=None, value=None):
+    def __init__(self, kind, z, label=None, value=None, ap_dia=0.0):
         self.kind = kind          # object | aperture | image | final
         self.z = z                # mm
         self.label = label or kind.upper()
         self.value = value        # extra text (e.g. aperture diameter)
+        # real hole diameter in mm - the picture draws the gap at this size,
+        # so the aperture is only visible when the view is magnified
+        self.ap_dia = ap_dia
 
     def __repr__(self):
         return "<Plane %s z=%.3f>" % (self.kind, self.z)
@@ -185,7 +188,7 @@ class BeamRays:
     the column's own r axis so the renderer can draw it in place.
     """
 
-    __slots__ = ("z", "ra", "rb", "polys", "r_max", "scale", "note")
+    __slots__ = ("z", "ra", "rb", "polys", "r_max", "scale", "note", "factor")
 
     def __init__(self):
         self.z = []               # mm
@@ -195,6 +198,33 @@ class BeamRays:
         self.r_max = 0.0          # max |r| of the pencil (p_max)
         self.scale = 1.0          # multiply r by this to draw on the column
         self.note = ""
+        self.factor = 0.0         # Set_Same_Scale_For_Ray_Pencils() factor
+
+    def physical_scale(self, ap_dia_mm, z_ap_mm):
+        """Scale that draws the pencil at its *real* size.
+
+        The rays are normalised, so their absolute size is arbitrary; the one
+        hard fact is that the beam is clipped by the aperture.  At the aperture
+        plane the pencil half width is ``factor * |ra|``, and that must equal
+        the hole radius, which fixes the true scale.
+        """
+        if self.factor <= 0.0 or ap_dia_mm <= 0.0 or len(self.z) < 2:
+            return 0.0
+        ra_ap = None
+        for i in range(1, len(self.z)):
+            z0, z1 = self.z[i - 1], self.z[i]
+            if z0 <= z_ap_mm <= z1 and z1 != z0:
+                t = (z_ap_mm - z0) / (z1 - z0)
+                ra_ap = self.ra[i - 1] + t * (self.ra[i] - self.ra[i - 1])
+                break
+        if ra_ap is None:
+            nearest = min(range(len(self.z)),
+                          key=lambda i: abs(self.z[i] - z_ap_mm))
+            ra_ap = self.ra[nearest]
+        width = abs(self.factor * ra_ap)
+        if width <= 0.0:
+            return 0.0
+        return (0.5 * ap_dia_mm) / width
 
     def __bool__(self):
         return bool(self.polys)
@@ -390,6 +420,7 @@ def build_beam(tracer, r_target=None):
 
     # Set_Same_Scale_For_Ray_Pencils(): factor = 0.5 * max|rb| / max|ra|
     factor = 0.5 * rb_max / ra_max
+    beam.factor = factor
 
     def clean(seq):
         return [v if math.isfinite(v) else 0.0 for v in seq]
@@ -463,7 +494,8 @@ def build_model(tracer, dat_path=None, search_dirs=None):
     if getattr(f, "nap", 1) and getattr(f, "ap_dia", 0.0) > 0.0:
         model.planes.append(
             Plane("aperture", f.zap * 1e3, "AP",
-                  "D %.1f um" % (f.ap_dia * 1e6)))
+                  "D %.1f um" % (f.ap_dia * 1e6),
+                  ap_dia=float(f.ap_dia) * 1.0e3))
     try:
         for j in range(1, int(getattr(f, "mcr", 1))):
             model.planes.append(Plane("image", f.zcr[j] * 1e3, "IM%d" % j))
@@ -591,8 +623,13 @@ def _nice_step(span, target=8):
 
 def draw_column(painter, rect, model, palette=None, show_dims=True,
                 show_legend=True, title="Column Configuration",
-                show_beam=True):
-    """Paint ``model`` into ``rect`` (a QRectF) with ``painter`` (a QPainter)."""
+                show_beam=True, zoom=1.0, center_z=None, center_r=None):
+    """Paint ``model`` into ``rect`` (a QRectF) with ``painter`` (a QPainter).
+
+    ``zoom`` (>1) magnifies the picture about (``center_z``, ``center_r``).
+    The geometry is always drawn at true scale, so the aperture hole (tens of
+    micrometres) is invisible at 1x and only opens up when magnified.
+    """
     from PyQt6.QtCore import QPointF, QRectF, Qt
     from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPen
 
@@ -645,24 +682,40 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
         box.moveLeft(box.center().x() - w2 * 0.5)
         box.setWidth(max(40.0, w2))
 
-    z_scale = box.width() / span
+    # ---- magnification ---------------------------------------------------
+    # The geometry is always drawn at true scale.  zoom > 1 keeps r and z on
+    # the same scale (the original's rule) and simply magnifies about
+    # (center_z, center_r): the visible window shrinks, z_scale grows.
+    zoom = max(1.0, min(2.0e5, float(zoom or 1.0)))
+    if center_z is None:
+        center_z = model.z_obj + 0.5 * span
+    if center_r is None:
+        center_r = 0.0
+    center_z = max(model.z_obj, min(model.z_img, float(center_z)))
+    center_r = max(-r_max_vis, min(r_max_vis, float(center_r)))
+
+    z_scale = (box.width() / span) * zoom
+    vis_span = span / zoom
+    vis_r = r_max_vis / zoom
+    vis_z0 = center_z - 0.5 * vis_span
+    vis_z1 = center_z + 0.5 * vis_span
 
     def px(z):
-        return box.left() + (z - model.z_obj) * z_scale
+        return box.center().x() + (z - center_z) * z_scale
 
     def py(r):
-        return box.center().y() - r * z_scale
+        return box.center().y() - (r - center_r) * z_scale
 
     # ---- plot frame + grid ---------------------------------------------
     painter.setPen(QPen(QColor(pal["frame"]), 1.0))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawRect(box)
 
-    step = _nice_step(span, 8)
+    step = _nice_step(vis_span, 8)
     painter.setPen(QPen(QColor(pal["grid"]), 0.9,
                         Qt.PenStyle.DotLine))
-    zt = math.ceil(model.z_obj / step) * step
-    while zt <= model.z_img + 1e-9:
+    zt = math.ceil(vis_z0 / step) * step
+    while zt <= vis_z1 + 1e-9:
         painter.drawLine(QPointF(px(zt), box.top()),
                          QPointF(px(zt), box.bottom()))
         zt += step
@@ -687,8 +740,22 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
     # Drawn on top of the lens outlines so the pencil stays readable.  The
     # original 2005 program draws these in a separate "ray" panel; here they
     # are overlaid on the column so the beam is seen inside the lens bore.
+    #
+    # The rays are normalised, so at 1x the pencil is exaggerated to be
+    # visible next to a 100 mm bore.  As the view is magnified that boost is
+    # blended away and the pencil converges on its true size - the size the
+    # aperture actually clips it to - so the 30 um hole is not buried under a
+    # 30 mm wide band.
     if show_beam and getattr(model, "beam", None):
         beam = model.beam
+        ap = model.plane("aperture")
+        s_true = 0.0
+        if ap is not None and getattr(ap, "ap_dia", 0.0) > 0.0:
+            s_true = beam.physical_scale(ap.ap_dia, ap.z)
+        if s_true > 0.0:
+            beam_eff = s_true + (beam.scale - s_true) / (zoom * zoom)
+        else:
+            beam_eff = beam.scale / zoom
         for key, pts in beam.polys:
             if len(pts) < 2:
                 continue
@@ -698,23 +765,51 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
                 pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawPolyline(
-                [QPointF(px(z), py(r * beam.scale)) for z, r in pts])
+                [QPointF(px(z), py(r * beam_eff)) for z, r in pts])
 
     # ---- planes ---------------------------------------------------------
     for pl in model.planes:
         x = px(pl.z)
         if pl.kind == "aperture":
-            # Draw_Inter_Image_And_Aperture_Plane(): two short dashes, one at
-            # each end of the axis.
+            # Draw_Inter_Image_And_Aperture_Plane(): the original marks the
+            # plane with two short dashes at the top and bottom of the box.
+            # It never draws the hole itself.  We draw the plane line and,
+            # at true scale, the real hole: a gap of ap_dia across the axis.
+            # At 1x the gap is a fraction of a pixel (30 um next to a 200 mm
+            # picture), so it only becomes visible when the view is magnified.
             painter.setPen(QPen(QColor(pal["aperture"]), 1.3))
             for y0, sgn in ((box.top(), 1.0), (box.bottom(), -1.0)):
                 painter.drawLine(QPointF(x, y0), QPointF(x, y0 + sgn * 14.0))
-            if pl.value:
-                faint = QColor(pal["aperture"])
-                faint.setAlpha(80)
+
+            dia = float(getattr(pl, "ap_dia", 0.0) or 0.0)      # mm
+            half = 0.5 * dia
+            gap_px = half * z_scale                             # screen px
+            faint = QColor(pal["aperture"])
+
+            if gap_px >= 0.75:
+                # magnified enough: draw the iris as two blades that stop at
+                # the true hole edge, so the 30 um gap is measurable on screen
+                y_in = py(half)          # lower edge of the hole (r = +dia/2)
+                y_out = py(-half)        # upper edge of the hole (r = -dia/2)
+                painter.setPen(QPen(QColor(pal["aperture"]), 1.6))
+                if y_in > box.top():
+                    painter.drawLine(QPointF(x, box.top()), QPointF(x, y_in))
+                if y_out < box.bottom():
+                    painter.drawLine(QPointF(x, y_out), QPointF(x, box.bottom()))
+                # the hole mouths, drawn as short ticks on the axis
+                painter.setPen(QPen(QColor(pal["aperture"]), 1.0))
+                painter.drawLine(QPointF(x - 3.0, y_in), QPointF(x + 3.0, y_in))
+                painter.drawLine(QPointF(x - 3.0, y_out), QPointF(x + 3.0, y_out))
+            else:
+                # true scale, sub-pixel hole: the plane line is all that can be
+                # drawn.  A dotted line marks where the (invisible) hole is.
+                faint.setAlpha(90)
                 painter.setPen(QPen(faint, 1.0, Qt.PenStyle.DotLine))
                 painter.drawLine(QPointF(x, box.top() + 14.0),
                                  QPointF(x, box.bottom() - 14.0))
+                painter.setPen(QPen(QColor(pal["aperture"]), 2.0))
+                painter.drawLine(QPointF(x - 4.0, py(0.0)),
+                                 QPointF(x + 4.0, py(0.0)))
         elif pl.kind in ("image", "final"):
             painter.setPen(QPen(QColor(pal["image"]), 1.0,
                                 Qt.PenStyle.DashLine))
@@ -741,26 +836,28 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
     # ---- r axis labels (Write_Column_Text) ------------------------------
     painter.setFont(small)
     painter.setPen(QPen(QColor(pal["text"])))
-    painter.drawText(QPointF(box.left() - fms.horizontalAdvance(_fmt(r_max_vis)) - 6.0,
-                             py(r_max_vis * 0.92)), _fmt(r_max_vis))
-    painter.drawText(QPointF(box.left() - fms.horizontalAdvance(_fmt(-r_max_vis)) - 6.0,
-                             py(-r_max_vis * 0.92) + fms.height()), _fmt(-r_max_vis))
+    r_top = min(r_max_vis, center_r + vis_r)
+    r_bot = max(-r_max_vis, center_r - vis_r)
+    painter.drawText(QPointF(box.left() - fms.horizontalAdvance(_fmt(r_top)) - 6.0,
+                             py(r_top * 0.92)), _fmt(r_top))
+    painter.drawText(QPointF(box.left() - fms.horizontalAdvance(_fmt(r_bot)) - 6.0,
+                             py(r_bot * 0.92) + fms.height()), _fmt(r_bot))
     painter.drawText(QPointF(box.left() - fms.horizontalAdvance("r(mm)") - 6.0,
                              py(0.0) - 4.0), "r(mm)")
 
     # ---- z axis labels (Write_Column_Text) ------------------------------
     yl = box.bottom() + fms.height()
     painter.setPen(QPen(QColor(pal["text"])))
-    painter.drawText(QPointF(px(model.z_obj) - fms.horizontalAdvance(_fmt(model.z_obj)) / 2.0,
-                             yl), _fmt(model.z_obj))
-    painter.drawText(QPointF(px(model.z_img) - fms.horizontalAdvance(_fmt(model.z_img)) / 2.0,
-                             yl), _fmt(model.z_img))
+    painter.drawText(QPointF(px(vis_z0) - fms.horizontalAdvance(_fmt(vis_z0)) / 2.0,
+                             yl), _fmt(vis_z0))
+    painter.drawText(QPointF(px(vis_z1) - fms.horizontalAdvance(_fmt(vis_z1)) / 2.0,
+                             yl), _fmt(vis_z1))
     painter.drawText(QPointF(box.center().x() - fms.horizontalAdvance("z(mm)") / 2.0,
                              yl), "z(mm)")
     # intermediate ticks
     painter.setPen(QPen(QColor(pal["tick"]), 0.9))
-    zt = math.ceil(model.z_obj / step) * step
-    while zt <= model.z_img + 1e-9:
+    zt = math.ceil(vis_z0 / step) * step
+    while zt <= vis_z1 + 1e-9:
         x = px(zt)
         painter.drawLine(QPointF(x, box.bottom()), QPointF(x, box.bottom() + 3.0))
         painter.drawLine(QPointF(x, box.top() - 3.0), QPointF(x, box.top()))
@@ -885,7 +982,7 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
 # ---------------------------------------------------------------------------
 def render_png(model, path, width=1700, height=820, palette=None,
                show_dims=True, show_legend=True, title="Column Configuration",
-               show_beam=True):
+               show_beam=True, zoom=1.0, center_z=None, center_r=None):
     """Write ``model`` to ``path`` as a PNG and return ``path``."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtCore import QRectF
@@ -905,7 +1002,8 @@ def render_png(model, path, width=1700, height=820, palette=None,
     try:
         draw_column(p, QRectF(0, 0, width, height), model, pal,
                     show_dims=show_dims, show_legend=show_legend,
-                    title=title, show_beam=show_beam)
+                    title=title, show_beam=show_beam,
+                    zoom=zoom, center_z=center_z, center_r=center_r)
     finally:
         p.end()
     if not img.save(path):
@@ -930,6 +1028,9 @@ try:                                    # pragma: no cover - import guarded
                                QSizePolicy.Policy.Expanding)
             self.model = None
             self.show_beam = True      # toggled by the "Beam trace" check box
+            self.zoom = 1.0            # magnification about the view centre
+            self.center_z = None       # mm; None = middle of the column
+            self.center_r = 0.0        # mm
 
         def set_model(self, model):
             self.model = model
@@ -941,6 +1042,47 @@ try:                                    # pragma: no cover - import guarded
 
         def has_beam(self):
             return bool(getattr(self.model, "beam", None))
+
+        # -- magnification ---------------------------------------------------
+        def set_zoom(self, zoom, center_z=None, center_r=None):
+            """Set the magnification (1x = true scale)."""
+            self.zoom = max(1.0, min(2.0e5, float(zoom or 1.0)))
+            if center_z is not None:
+                self.center_z = float(center_z)
+            if center_r is not None:
+                self.center_r = float(center_r)
+            self.update()
+            return self.zoom
+
+        def zoom_in(self):
+            return self.set_zoom(self.zoom * 2.0)
+
+        def zoom_out(self):
+            return self.set_zoom(self.zoom / 2.0)
+
+        def reset_zoom(self):
+            self.center_z = None
+            self.center_r = 0.0
+            return self.set_zoom(1.0)
+
+        def focus_aperture(self, zoom=200.0):
+            """Magnify about the aperture plane so the hole is visible."""
+            ap = None
+            if self.model is not None:
+                ap = self.model.plane("aperture")
+            if ap is None:
+                return self.set_zoom(zoom)
+            return self.set_zoom(zoom, ap.z, 0.0)
+
+        def visible_span(self):
+            """(z0, z1) currently shown, in mm."""
+            m = self.model
+            if m is None or m.span <= 0:
+                return (0.0, 0.0)
+            span = m.span / self.zoom
+            c = (m.z_obj + 0.5 * m.span) if self.center_z is None \
+                else self.center_z
+            return (c - 0.5 * span, c + 0.5 * span)
 
         def paintEvent(self, ev):
             from PyQt6.QtCore import QRectF
@@ -954,7 +1096,14 @@ try:                                    # pragma: no cover - import guarded
                                "run a column calculation to see the column")
                     return
                 draw_column(p, QRectF(0, 0, self.width(), self.height()),
-                            self.model, show_beam=self.show_beam)
+                            self.model, show_beam=self.show_beam,
+                            zoom=self.zoom, center_z=self.center_z,
+                            center_r=self.center_r)
+                # magnification badge (only when zoomed)
+                if self.zoom > 1.0001:
+                    p.setPen(QColor(DEFAULT_PALETTE["dim"]))
+                    p.drawText(8, self.height() - 8,
+                               "zoom x%.0f" % self.zoom)
             finally:
                 p.end()
 
