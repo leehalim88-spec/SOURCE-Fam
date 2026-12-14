@@ -7200,6 +7200,101 @@ def _nice_step(span, target=8):
     return 10.0 * mag
 
 
+class ColumnView(object):
+    """Plot box + the z/r -> pixel mapping for one rendered picture.
+
+    The widget and the PNG writer both use this, so a mouse coordinate can be
+    turned back into millimetres with the very numbers the picture was drawn
+    with (that is what makes drag-to-pan and wheel-zoom land where the user
+    points).
+    """
+
+    def __init__(self, rect, model, show_dims=True, show_legend=True,
+                 zoom=1.0, center_z=None, center_r=None):
+        mL = 74.0
+        mR = 268.0 if show_legend else 24.0
+        mT = 34.0
+        nlanes = (len([L for L in model.lenses if L.z_start is not None])
+                  if show_dims else 0)
+        mB = 30.0 + 18.0 * (nlanes + 1)
+
+        self.rect = rect
+        self.box = [rect.left() + mL, rect.top() + mT,
+                    max(40.0, rect.width() - mL - mR),
+                    max(40.0, rect.height() - mT - mB)]
+        self.span = model.span if model.span else 1.0
+        self.r_max_vis = model.r_max if model.r_max > 0 else 0.5 * self.span
+        self.z_obj = model.z_obj
+        self.z_img = model.z_img
+        self.model = model
+
+        # Set_Column_Scale() + "same scale for r and z": shrink the box (never
+        # the data) until 2*r_max fits the width-derived scale.
+        bw, bh = self.box[2], self.box[3]
+        need_h = 2.0 * self.r_max_vis * (bw / self.span)
+        if need_h <= bh:
+            self.box[1] += (bh - need_h) * 0.5
+            self.box[3] = need_h
+        else:
+            w2 = self.span * (bh / (2.0 * self.r_max_vis))
+            self.box[0] += (bw - w2) * 0.5
+            self.box[2] = max(40.0, w2)
+
+        self.zoom = max(1.0, min(2.0e5, float(zoom or 1.0)))
+        if center_z is None:
+            center_z = model.z_obj + 0.5 * self.span
+        if center_r is None:
+            center_r = 0.0
+        self.center_z = self.clamp_z(center_z)
+        self.center_r = self.clamp_r(center_r)
+
+        self.z_scale = (self.box[2] / self.span) * self.zoom
+        self.vis_span = self.span / self.zoom
+        self.vis_r = self.r_max_vis / self.zoom
+        self.vis_z0 = self.center_z - 0.5 * self.vis_span
+        self.vis_z1 = self.center_z + 0.5 * self.vis_span
+
+    # -- clamping ----------------------------------------------------------
+    def clamp_z(self, z):
+        half = 0.5 * self.span / self.zoom
+        lo, hi = self.z_obj + half, self.z_img - half
+        if lo > hi:                            # zoomed past the whole column
+            return 0.5 * (self.z_obj + self.z_img)
+        return max(lo, min(hi, float(z)))
+
+    def clamp_r(self, r):
+        half = self.r_max_vis / self.zoom
+        lo, hi = -self.r_max_vis + half, self.r_max_vis - half
+        if lo > hi:
+            return 0.0
+        return max(lo, min(hi, float(r)))
+
+    # -- mapping -----------------------------------------------------------
+    @property
+    def cx(self):
+        return self.box[0] + 0.5 * self.box[2]
+
+    @property
+    def cy(self):
+        return self.box[1] + 0.5 * self.box[3]
+
+    def px(self, z):
+        return self.cx + (z - self.center_z) * self.z_scale
+
+    def py(self, r):
+        return self.cy - (r - self.center_r) * self.z_scale
+
+    def to_z(self, x):
+        return self.center_z + (x - self.cx) / self.z_scale
+
+    def to_r(self, y):
+        return self.center_r - (y - self.cy) / self.z_scale
+
+    def in_box(self, x, y, pad=0.0):
+        return (self.box[0] - pad <= x <= self.box[0] + self.box[2] + pad
+                and self.box[1] - pad <= y <= self.box[1] + self.box[3] + pad)
+
+
 def draw_column(painter, rect, model, palette=None, show_dims=True,
                 show_legend=True, title="Column Configuration",
                 show_beam=True, zoom=1.0, center_z=None, center_r=None):
@@ -7234,61 +7329,34 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
     painter.fillRect(rect, QColor(pal["bg"]))
 
     # ---- margins --------------------------------------------------------
-    mL = 74.0
-    mR = 268.0 if show_legend else 24.0
-    mT = 34.0
-    nlanes = (len([L for L in model.lenses if L.z_start is not None])
-              if show_dims else 0)
-    mB = 30.0 + 18.0 * (nlanes + 1)
-
-    box = QRectF(rect.left() + mL, rect.top() + mT,
-                 max(40.0, rect.width() - mL - mR),
-                 max(40.0, rect.height() - mT - mB))
-
-    span = model.span if model.span else 1.0
-    r_max_vis = model.r_max if model.r_max > 0 else 0.5 * span
-
-    # Set_Column_Scale() + "use same scale for r and z direction":
-    #     z_scale = r_scale = w / (zia - zoa)
-    # The visible half height is therefore fixed by 2*r_max, so shrink the
-    # plot box (never the data) until the equal-scale rule holds.
-    need_h = 2.0 * r_max_vis * (box.width() / span)
-    if need_h <= box.height():
-        box.moveTop(box.center().y() - need_h * 0.5)
-        box.setHeight(need_h)
-    else:
-        w2 = span * (box.height() / (2.0 * r_max_vis))
-        box.moveLeft(box.center().x() - w2 * 0.5)
-        box.setWidth(max(40.0, w2))
-
-    # ---- magnification ---------------------------------------------------
-    # The geometry is always drawn at true scale.  zoom > 1 keeps r and z on
-    # the same scale (the original's rule) and simply magnifies about
-    # (center_z, center_r): the visible window shrinks, z_scale grows.
-    zoom = max(1.0, min(2.0e5, float(zoom or 1.0)))
-    if center_z is None:
-        center_z = model.z_obj + 0.5 * span
-    if center_r is None:
-        center_r = 0.0
-    center_z = max(model.z_obj, min(model.z_img, float(center_z)))
-    center_r = max(-r_max_vis, min(r_max_vis, float(center_r)))
-
-    z_scale = (box.width() / span) * zoom
-    vis_span = span / zoom
-    vis_r = r_max_vis / zoom
-    vis_z0 = center_z - 0.5 * vis_span
-    vis_z1 = center_z + 0.5 * vis_span
-
-    def px(z):
-        return box.center().x() + (z - center_z) * z_scale
-
-    def py(r):
-        return box.center().y() - (r - center_r) * z_scale
+    view = ColumnView(rect, model, show_dims=show_dims,
+                      show_legend=show_legend, zoom=zoom,
+                      center_z=center_z, center_r=center_r)
+    _b = view.box
+    box = QRectF(_b[0], _b[1], _b[2], _b[3])
+    span = view.span
+    r_max_vis = view.r_max_vis
+    zoom = view.zoom
+    z_scale = view.z_scale
+    vis_span = view.vis_span
+    vis_r = view.vis_r
+    vis_z0 = view.vis_z0
+    vis_z1 = view.vis_z1
+    center_z = view.center_z
+    center_r = view.center_r
+    px = view.px
+    py = view.py
 
     # ---- plot frame + grid ---------------------------------------------
     painter.setPen(QPen(QColor(pal["frame"]), 1.0))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawRect(box)
+
+    # Everything from here on is clipped to the box: at high zoom the lens
+    # outlines are far bigger than the window and must not spill over the
+    # labels of the neighbouring plot.
+    painter.save()
+    painter.setClipRect(box)
 
     step = _nice_step(vis_span, 8)
     painter.setPen(QPen(QColor(pal["grid"]), 0.9,
@@ -7399,6 +7467,10 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
             painter.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
 
     # ---- lens labels (ML1 / ML2), like the screenshot --------------------
+    # the box clip ends here: everything below (axis labels, dimension lanes,
+    # legend, caption) is drawn in the margins, outside the box
+    painter.restore()
+
     painter.setFont(small)
     painter.setPen(QPen(QColor(pal["text"])))
     for L in model.lenses:
@@ -7410,7 +7482,12 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
         if yt < box.top() + fms.height():
             yt = box.top() + fms.height()
         tag = "ML%d" % L.index
-        painter.drawText(QPointF(xc - fms.horizontalAdvance(tag) / 2.0, yt), tag)
+        tw = fms.horizontalAdvance(tag)
+        if xc + tw < box.left() or xc - tw > box.right():
+            continue                    # lens is outside the magnified window
+        xc = max(box.left() + tw * 0.5 + 1.0,
+                 min(xc, box.right() - tw * 0.5 - 1.0))
+        painter.drawText(QPointF(xc - tw / 2.0, yt), tag)
 
     # ---- r axis labels (Write_Column_Text) ------------------------------
     painter.setFont(small)
@@ -7449,9 +7526,23 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
         arrow = 3.0
 
         def dim_line(x0, x1, y, text, colour):
+            # Clip the lane to the visible window.  When magnified, an
+            # element is usually *outside* the window, and a lane drawn at
+            # its real (off-screen) x would run past the frame with its
+            # label invisible - so only draw the part that is on screen.
+            xa, xb = min(x0, x1), max(x0, x1)
+            if xb <= box.left() or xa >= box.right():
+                return                  # completely outside the magnified window
+            if xa < box.left() and xb > box.right():
+                return                  # spans the whole window: a full-width
+                                        # line here would mean nothing
+            ca = max(xa, box.left())
+            cb = min(xb, box.right())
             painter.setPen(QPen(QColor(colour), 0.9))
-            painter.drawLine(QPointF(x0, y), QPointF(x1, y))
+            painter.drawLine(QPointF(ca, y), QPointF(cb, y))
             for xx, sgn in ((x0, 1.0), (x1, -1.0)):
+                if not (box.left() - 0.5 <= xx <= box.right() + 0.5):
+                    continue                # that end is off screen
                 painter.drawLine(QPointF(xx, y - arrow),
                                  QPointF(xx, y + arrow))
                 painter.drawLine(QPointF(xx, y),
@@ -7459,12 +7550,12 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
                 painter.drawLine(QPointF(xx, y),
                                  QPointF(xx + sgn * 5.0, y + 2.4))
             tw = fms.horizontalAdvance(text)
-            painter.fillRect(QRectF(0.5 * (x0 + x1) - tw / 2.0 - 2.0,
-                                    y - fms.height() + 1.0, tw + 4.0,
-                                    fms.height()),
+            xt = 0.5 * (ca + cb) - tw / 2.0
+            xt = max(box.left() + 2.0, min(xt, box.right() - tw - 2.0))
+            painter.fillRect(QRectF(xt - 2.0, y - fms.height() + 1.0,
+                                    tw + 4.0, fms.height()),
                              QBrush(QColor(pal["bg"])))
-            painter.drawText(QPointF(0.5 * (x0 + x1) - tw / 2.0,
-                                     y - 3.0), text)
+            painter.drawText(QPointF(xt, y - 3.0), text)
 
         y0 = box.bottom() + 17.0 + fms.height()
         # per-lens length
@@ -7485,7 +7576,7 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
 
     # ---- plane labels ---------------------------------------------------
     painter.setFont(small)
-    painter.setPen(QPen(QColor(pal["text"])))
+    painter.setPen(QPen(QColor(pal["text"]), 1.0))
     prev_right = -1e9
     for pl in model.planes:
         x = px(pl.z)
@@ -7493,6 +7584,8 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
         if pl.value:
             txt += " " + pl.value
         w = fms.horizontalAdvance(txt)
+        if x < box.left() - w or x > box.right() + w:
+            continue                    # plane is outside the magnified window
         xt = x - w / 2.0
         xt = max(box.left() + 1.0, min(xt, box.right() - w - 1.0))
         yt = box.top() - 6.0
@@ -7503,7 +7596,7 @@ def draw_column(painter, rect, model, palette=None, show_dims=True,
 
     # ---- legend ---------------------------------------------------------
     if show_legend:
-        x0 = rect.right() - mR + 16.0
+        x0 = box.right() + 16.0
         avail = rect.right() - x0 - 4.0
         y = rect.top() + ch_h * 0.95
 
@@ -7595,10 +7688,26 @@ def render_png(model, path, width=1700, height=820, palette=None,
 # ---------------------------------------------------------------------------
 try:                                    # pragma: no cover - import guarded
     from PyQt6.QtWidgets import QSizePolicy, QWidget
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import Qt, pyqtSignal
 
     class ColumnDiagram(QWidget):
-        """Live "Column Configuration" panel."""
+        """Live "Column Configuration" panel.
+
+        Everything is drawn at true scale, so the picture has to be magnified
+        and then *moved* to look at a detail such as the aperture hole.  The
+        view is therefore (``zoom``, ``center_z``, ``center_r``) and can be
+        driven four ways:
+
+        * toolbar buttons in the GUI (``zoom_in``/``zoom_out``/``pan_*``)
+        * drag with the left button      - grab the picture and slide it
+        * mouse wheel                    - zoom about the point under the cursor
+        * arrow keys (+ - 0 A)           - pan / zoom with the keyboard
+
+        ``viewChanged`` fires whenever any of those moves the view, so an
+        external readout can follow it.
+        """
+
+        viewChanged = pyqtSignal()
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -7610,10 +7719,15 @@ try:                                    # pragma: no cover - import guarded
             self.zoom = 1.0            # magnification about the view centre
             self.center_z = None       # mm; None = middle of the column
             self.center_r = 0.0        # mm
+            self._drag_from = None     # (x, y, center_z, center_r)
+            self._panning = False
+            self.setMouseTracking(True)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)   # keys need it
 
         def set_model(self, model):
             self.model = model
             self.update()
+            self.viewChanged.emit()
 
         def set_show_beam(self, on):
             self.show_beam = bool(on)
@@ -7622,15 +7736,41 @@ try:                                    # pragma: no cover - import guarded
         def has_beam(self):
             return bool(getattr(self.model, "beam", None))
 
+        # -- the box the picture was drawn in --------------------------------
+        def view(self):
+            """The :class:`ColumnView` for the current widget size."""
+            from PyQt6.QtCore import QRectF
+            if self.model is None:
+                return None
+            return ColumnView(QRectF(0, 0, self.width(), self.height()),
+                              self.model, show_dims=True, show_legend=True,
+                              zoom=self.zoom, center_z=self.center_z,
+                              center_r=self.center_r)
+
+        def _clamped(self, zoom, cz, cr):
+            """Clamp the new view centre to the model (keeps it on screen)."""
+            v = self.view()
+            if v is None:
+                return cz, cr
+            z = max(1.0, min(2.0e5, float(zoom or 1.0)))
+            v.zoom = z
+            return v.clamp_z(cz), v.clamp_r(cr)
+
         # -- magnification ---------------------------------------------------
         def set_zoom(self, zoom, center_z=None, center_r=None):
-            """Set the magnification (1x = true scale)."""
-            self.zoom = max(1.0, min(2.0e5, float(zoom or 1.0)))
-            if center_z is not None:
-                self.center_z = float(center_z)
-            if center_r is not None:
-                self.center_r = float(center_r)
+            """Set the magnification (1x = true scale), keeping the centre valid."""
+            z = max(1.0, min(2.0e5, float(zoom or 1.0)))
+            cz = self.center_z if center_z is None else float(center_z)
+            cr = self.center_r if center_r is None else float(center_r)
+            if self.model is not None:
+                if cz is None:
+                    cz = self.model.z_obj + 0.5 * self.model.span
+                cz, cr = self._clamped(z, cz, cr)
+            self.zoom = z
+            self.center_z = cz
+            self.center_r = cr
             self.update()
+            self.viewChanged.emit()
             return self.zoom
 
         def zoom_in(self):
@@ -7644,14 +7784,52 @@ try:                                    # pragma: no cover - import guarded
             self.center_r = 0.0
             return self.set_zoom(1.0)
 
-        def focus_aperture(self, zoom=200.0):
+        def focus_aperture(self, zoom=None):
             """Magnify about the aperture plane so the hole is visible."""
             ap = None
             if self.model is not None:
                 ap = self.model.plane("aperture")
             if ap is None:
-                return self.set_zoom(zoom)
-            return self.set_zoom(zoom, ap.z, 0.0)
+                return self.set_zoom(zoom or max(self.zoom, 1.0) * 2.0)
+            # 200x is where a 30 um hole becomes ~6 px; go bigger if already
+            # zoomed further in so the button never zooms *out* unexpectedly.
+            target = max(float(zoom or 200.0), self.zoom if self.zoom >= 200.0
+                         else 0.0)
+            return self.set_zoom(target, ap.z, 0.0)
+
+        def zoom_at(self, factor, x, y):
+            """Zoom about the model point under the cursor at (x, y)."""
+            v = self.view()
+            if v is None:
+                return self.set_zoom(self.zoom * factor)
+            z_want = max(1.0, min(2.0e5, self.zoom * factor))
+            # keep the mm point under the cursor pinned to the same pixel
+            mz, mr = v.to_z(x), v.to_r(y)
+            v2 = self.view()
+            v2.zoom = z_want
+            v2.z_scale = (v2.box[2] / v2.span) * z_want
+            v2.vis_span = v2.span / z_want
+            v2.vis_r = v2.r_max_vis / z_want
+            # new centre so that (mz, mr) lands back on (x, y)
+            cz = mz - (x - v2.cx) / v2.z_scale
+            cr = mr + (y - v2.cy) / v2.z_scale
+            return self.set_zoom(z_want, cz, cr)
+
+        def pan_by_pixels(self, dx, dy):
+            """Shift the view by a pixel offset (drag)."""
+            if self.zoom <= 1.0:
+                return False
+            v = self.view()
+            if v is None:
+                return False
+            cz = (self.center_z if self.center_z is not None
+                  else self.model.z_obj + 0.5 * self.model.span)
+            cz = cz - dx / v.z_scale
+            cr = self.center_r + dy / v.z_scale
+            return self.set_zoom(self.zoom, cz, cr) is not None
+
+        def pan_to(self, center_z=None, center_r=None):
+            return self.set_zoom(self.zoom, center_z, center_r)
 
         def visible_span(self):
             """(z0, z1) currently shown, in mm."""
@@ -7663,9 +7841,105 @@ try:                                    # pragma: no cover - import guarded
                 else self.center_z
             return (c - 0.5 * span, c + 0.5 * span)
 
+        # -- mouse / wheel / keyboard ----------------------------------------
+        def mousePressEvent(self, ev):
+            if self.model is None:
+                return
+            if ev.button() == Qt.MouseButton.LeftButton and self.zoom > 1.0:
+                v = self.view()
+                if v is not None and v.in_box(ev.position().x(),
+                                              ev.position().y(), pad=40.0):
+                    self._drag_from = (ev.position().x(), ev.position().y())
+                    self._panning = True
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    ev.accept()
+                    return
+            super().mousePressEvent(ev)
+
+        def mouseMoveEvent(self, ev):
+            if self._panning and self._drag_from is not None:
+                x0, y0 = self._drag_from
+                x1, y1 = ev.position().x(), ev.position().y()
+                self.pan_by_pixels(x1 - x0, y1 - y0)
+                self._drag_from = (x1, y1)
+                ev.accept()
+                return
+            # hover hint: the plot can be dragged once magnified
+            if self.model is not None and self.zoom > 1.0:
+                v = self.view()
+                if v is not None and v.in_box(ev.position().x(),
+                                              ev.position().y(), pad=40.0):
+                    self.setCursor(Qt.CursorShape.OpenHandCursor)
+                else:
+                    self.unsetCursor()
+            super().mouseMoveEvent(ev)
+
+        def mouseReleaseEvent(self, ev):
+            if self._panning:
+                self._panning = False
+                self._drag_from = None
+                self.unsetCursor()
+                ev.accept()
+                return
+            super().mouseReleaseEvent(ev)
+
+        def mouseDoubleClickEvent(self, ev):
+            """Double click: jump to x1 (whole column)."""
+            if self.model is not None:
+                self.reset_zoom()
+                ev.accept()
+                return
+            super().mouseDoubleClickEvent(ev)
+
+        def wheelEvent(self, ev):
+            if self.model is None:
+                return
+            delta = ev.angleDelta().y()
+            if delta == 0:
+                return
+            factor = 1.25 if delta > 0 else 1.0 / 1.25
+            self.zoom_at(factor, ev.position().x(), ev.position().y())
+            ev.accept()
+
+        def keyPressEvent(self, ev):
+            k = ev.key()
+            if self.model is None:
+                return super().keyPressEvent(ev)
+            if k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.zoom_in()
+            elif k in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+                self.zoom_out()
+            elif k == Qt.Key.Key_0:
+                self.reset_zoom()
+            elif k == Qt.Key.Key_A:
+                self.focus_aperture()
+            elif k == Qt.Key.Key_Left:
+                self.pan_step(-1, 0)
+            elif k == Qt.Key.Key_Right:
+                self.pan_step(+1, 0)
+            elif k == Qt.Key.Key_Up:
+                self.pan_step(0, +1)
+            elif k == Qt.Key.Key_Down:
+                self.pan_step(0, -1)
+            else:
+                return super().keyPressEvent(ev)
+            ev.accept()
+
+        def pan_step(self, dz, dr):
+            """Arrow keys: move the view by 8% of what is visible."""
+            if self.zoom <= 1.0:
+                return False
+            z0, z1 = self.visible_span()
+            cz = (self.center_z if self.center_z is not None
+                  else self.model.z_obj + 0.5 * self.model.span)
+            cz += dz * 0.08 * (z1 - z0)
+            cr = self.center_r + dr * 0.08 * (2.0 * self.model.r_max
+                                              / self.zoom)
+            return self.set_zoom(self.zoom, cz, cr) is not None
+
         def paintEvent(self, ev):
             from PyQt6.QtCore import QRectF
-            from PyQt6.QtGui import QPainter
+            from PyQt6.QtGui import QFont, QPainter
             p = QPainter(self)
             try:
                 if self.model is None:
@@ -7678,11 +7952,27 @@ try:                                    # pragma: no cover - import guarded
                             self.model, show_beam=self.show_beam,
                             zoom=self.zoom, center_z=self.center_z,
                             center_r=self.center_r)
-                # magnification badge (only when zoomed)
+                # magnification badge (only when zoomed): a small pill in the
+                # bottom-left corner, clear of the caption and the axis labels,
+                # so the user can always see where the magnified window is.
                 if self.zoom > 1.0001:
-                    p.setPen(QColor(DEFAULT_PALETTE["dim"]))
-                    p.drawText(8, self.height() - 8,
-                               "zoom x%.0f" % self.zoom)
+                    z0, z1 = self.visible_span()
+                    txt = ("zoom x%.0f   z %.3f .. %.3f mm   r %+.4f mm"
+                           % (self.zoom, z0, z1, self.center_r))
+                    p.setFont(QFont("DejaVu Sans Mono", 8))
+                    fmx = p.fontMetrics()
+                    tw = fmx.horizontalAdvance(txt)
+                    th = fmx.height()
+                    by = self.height() - th - 8.0
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(255, 255, 225, 235))
+                    p.drawRoundedRect(QRectF(6.0, by, tw + 12.0, th + 4.0),
+                                      3, 3)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QColor(110, 90, 0))
+                    p.drawText(QRectF(12.0, by, tw + 6.0, th + 4.0),
+                               Qt.AlignmentFlag.AlignVCenter
+                               | Qt.AlignmentFlag.AlignLeft, txt)
             finally:
                 p.end()
 
@@ -8311,10 +8601,51 @@ if _QT_AVAILABLE:
             self.zoom_rst_btn.setToolTip("확대를 풀고 컬럼 전체를 봅니다 (x1).")
             self.zoom_rst_btn.clicked.connect(self.zoom_reset_column)
             bar.addWidget(self.zoom_rst_btn)
+
+            # ---- pan: slide the magnified window over the column -------------
+            bar.addSpacing(10)
+            bar.addWidget(QLabel("이동"))
+            self.pan_l_btn = QPushButton("\u25c0")
+            self.pan_l_btn.setFixedWidth(28)
+            self.pan_l_btn.setToolTip("왼쪽(물체 쪽)으로 이동  (←)")
+            self.pan_l_btn.clicked.connect(self.pan_left_column)
+            bar.addWidget(self.pan_l_btn)
+
+            self.pan_r_btn = QPushButton("\u25b6")
+            self.pan_r_btn.setFixedWidth(28)
+            self.pan_r_btn.setToolTip("오른쪽(상 쪽)으로 이동  (→)")
+            self.pan_r_btn.clicked.connect(self.pan_right_column)
+            bar.addWidget(self.pan_r_btn)
+
+            self.pan_u_btn = QPushButton("\u25b2")
+            self.pan_u_btn.setFixedWidth(28)
+            self.pan_u_btn.setToolTip("위(+r)로 이동  (↑)")
+            self.pan_u_btn.clicked.connect(self.pan_up_column)
+            bar.addWidget(self.pan_u_btn)
+
+            self.pan_d_btn = QPushButton("\u25bc")
+            self.pan_d_btn.setFixedWidth(28)
+            self.pan_d_btn.setToolTip("아래(-r)로 이동  (↓)")
+            self.pan_d_btn.clicked.connect(self.pan_down_column)
+            bar.addWidget(self.pan_d_btn)
+
+            # where the magnified window currently sits (mm)
+            self.view_lb = QLabel("")
+            self.view_lb.setStyleSheet("color:#666;")
+            self.view_lb.setToolTip(
+                "지금 화면에 보이는 z 구간과 중심 높이입니다.\n"
+                "그림을 마우스로 끌어도 같은 이동이 됩니다.")
+            bar.addWidget(self.view_lb)
+
             bar.addStretch(1)
             lay.addLayout(bar)
 
             lay.addWidget(self.p_col, 1)
+
+            # keep the readout in sync with mouse / wheel / keyboard panning
+            if hasattr(self.p_col, "viewChanged"):
+                self.p_col.viewChanged.connect(self._update_zoom_label)
+            self._update_zoom_label()
             return w
 
         def _apply_zoom(self, fn, *args):
@@ -8326,21 +8657,58 @@ if _QT_AVAILABLE:
                 self.say("zoom: %s" % exc)
                 return
             self._update_zoom_label()
-            ap = None
-            try:
-                ap = self.p_col.model.plane("aperture")
-            except Exception:
-                pass
             msg = "확대 x%.0f" % z
-            if ap is not None and getattr(ap, "ap_dia", 0):
-                msg += "  (어퍼쳐 %.1f um" % (ap.ap_dia * 1000.0)
-                px = ap.ap_dia * 1000.0 * getattr(self.p_col, "zoom", 1.0)
-                msg += " -> 화면 %.1f px)" % px
+            if self.p_col.model is not None:
+                try:
+                    z0, z1 = self.p_col.visible_span()
+                    msg += "   보이는 구간 z %.2f .. %.2f mm" % (z0, z1)
+                except Exception:
+                    pass
+            px = self._aperture_px()
+            if px is not None:
+                ap = self.p_col.model.plane("aperture")
+                msg += ("   (어퍼쳐 %.1f um -> 화면 %.2f px)"
+                        % (ap.ap_dia * 1000.0, px))
             self.say(msg)
 
+        def _aperture_px(self):
+            """Width of the aperture hole on screen, in pixels (or None)."""
+            if self.p_col is None or self.p_col.model is None:
+                return None
+            ap = self.p_col.model.plane("aperture")
+            if ap is None or not getattr(ap, "ap_dia", 0):
+                return None
+            try:
+                v = self.p_col.view()
+            except Exception:
+                return None
+            if v is None:
+                return None
+            return ap.ap_dia * v.z_scale          # mm * (px/mm) = px
+
         def _update_zoom_label(self):
+            if self.p_col is None:
+                return
             z = getattr(self.p_col, "zoom", 1.0) or 1.0
             self.zoom_lb.setText("x%.0f" % z)
+            # pan buttons only make sense once the picture is magnified
+            try:
+                for b in (self.pan_l_btn, self.pan_r_btn,
+                          self.pan_u_btn, self.pan_d_btn):
+                    b.setEnabled(z > 1.0001)
+            except Exception:
+                pass
+            if not hasattr(self, "view_lb"):
+                return
+            try:
+                if self.p_col.model is None:
+                    self.view_lb.setText("")
+                    return
+                z0, z1 = self.p_col.visible_span()
+                self.view_lb.setText("z %.2f .. %.2f mm   r %+.3f mm"
+                                     % (z0, z1, self.p_col.center_r or 0.0))
+            except Exception:
+                self.view_lb.setText("")
 
         def zoom_in_column(self):
             self._apply_zoom(self.p_col.zoom_in)
@@ -8353,6 +8721,34 @@ if _QT_AVAILABLE:
 
         def zoom_reset_column(self):
             self._apply_zoom(self.p_col.reset_zoom)
+
+        # -- panning the magnified window ---------------------------------------
+        def _pan_column(self, dz, dr):
+            if self.p_col is None or not hasattr(self.p_col, "pan_step"):
+                return
+            if (getattr(self.p_col, "zoom", 1.0) or 1.0) <= 1.0001:
+                self.say("이동: 먼저 확대하세요 ([+] 또는 [어퍼쳐 확대]).")
+                return
+            try:
+                self.p_col.pan_step(dz, dr)
+            except Exception as exc:
+                self.say("이동: %s" % exc)
+                return
+            self._update_zoom_label()
+            z0, z1 = self.p_col.visible_span()
+            self.say("이동  ->  보이는 구간 z %.2f .. %.2f mm" % (z0, z1))
+
+        def pan_left_column(self):
+            self._pan_column(-1, 0)
+
+        def pan_right_column(self):
+            self._pan_column(+1, 0)
+
+        def pan_up_column(self):
+            self._pan_column(0, +1)
+
+        def pan_down_column(self):
+            self._pan_column(0, -1)
 
         # -- right panel --------------------------------------------------------
         def _build_right(self):

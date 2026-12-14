@@ -582,10 +582,51 @@ class MainWindow(QMainWindow):
         self.zoom_rst_btn.setToolTip("확대를 풀고 컬럼 전체를 봅니다 (x1).")
         self.zoom_rst_btn.clicked.connect(self.zoom_reset_column)
         bar.addWidget(self.zoom_rst_btn)
+
+        # ---- pan: slide the magnified window over the column -------------
+        bar.addSpacing(10)
+        bar.addWidget(QLabel("이동"))
+        self.pan_l_btn = QPushButton("\u25c0")
+        self.pan_l_btn.setFixedWidth(28)
+        self.pan_l_btn.setToolTip("왼쪽(물체 쪽)으로 이동  (←)")
+        self.pan_l_btn.clicked.connect(self.pan_left_column)
+        bar.addWidget(self.pan_l_btn)
+
+        self.pan_r_btn = QPushButton("\u25b6")
+        self.pan_r_btn.setFixedWidth(28)
+        self.pan_r_btn.setToolTip("오른쪽(상 쪽)으로 이동  (→)")
+        self.pan_r_btn.clicked.connect(self.pan_right_column)
+        bar.addWidget(self.pan_r_btn)
+
+        self.pan_u_btn = QPushButton("\u25b2")
+        self.pan_u_btn.setFixedWidth(28)
+        self.pan_u_btn.setToolTip("위(+r)로 이동  (↑)")
+        self.pan_u_btn.clicked.connect(self.pan_up_column)
+        bar.addWidget(self.pan_u_btn)
+
+        self.pan_d_btn = QPushButton("\u25bc")
+        self.pan_d_btn.setFixedWidth(28)
+        self.pan_d_btn.setToolTip("아래(-r)로 이동  (↓)")
+        self.pan_d_btn.clicked.connect(self.pan_down_column)
+        bar.addWidget(self.pan_d_btn)
+
+        # where the magnified window currently sits (mm)
+        self.view_lb = QLabel("")
+        self.view_lb.setStyleSheet("color:#666;")
+        self.view_lb.setToolTip(
+            "지금 화면에 보이는 z 구간과 중심 높이입니다.\n"
+            "그림을 마우스로 끌어도 같은 이동이 됩니다.")
+        bar.addWidget(self.view_lb)
+
         bar.addStretch(1)
         lay.addLayout(bar)
 
         lay.addWidget(self.p_col, 1)
+
+        # keep the readout in sync with mouse / wheel / keyboard panning
+        if hasattr(self.p_col, "viewChanged"):
+            self.p_col.viewChanged.connect(self._update_zoom_label)
+        self._update_zoom_label()
         return w
 
     def _apply_zoom(self, fn, *args):
@@ -597,21 +638,58 @@ class MainWindow(QMainWindow):
             self.say("zoom: %s" % exc)
             return
         self._update_zoom_label()
-        ap = None
-        try:
-            ap = self.p_col.model.plane("aperture")
-        except Exception:
-            pass
         msg = "확대 x%.0f" % z
-        if ap is not None and getattr(ap, "ap_dia", 0):
-            msg += "  (어퍼쳐 %.1f um" % (ap.ap_dia * 1000.0)
-            px = ap.ap_dia * 1000.0 * getattr(self.p_col, "zoom", 1.0)
-            msg += " -> 화면 %.1f px)" % px
+        if self.p_col.model is not None:
+            try:
+                z0, z1 = self.p_col.visible_span()
+                msg += "   보이는 구간 z %.2f .. %.2f mm" % (z0, z1)
+            except Exception:
+                pass
+        px = self._aperture_px()
+        if px is not None:
+            ap = self.p_col.model.plane("aperture")
+            msg += ("   (어퍼쳐 %.1f um -> 화면 %.2f px)"
+                    % (ap.ap_dia * 1000.0, px))
         self.say(msg)
 
+    def _aperture_px(self):
+        """Width of the aperture hole on screen, in pixels (or None)."""
+        if self.p_col is None or self.p_col.model is None:
+            return None
+        ap = self.p_col.model.plane("aperture")
+        if ap is None or not getattr(ap, "ap_dia", 0):
+            return None
+        try:
+            v = self.p_col.view()
+        except Exception:
+            return None
+        if v is None:
+            return None
+        return ap.ap_dia * v.z_scale          # mm * (px/mm) = px
+
     def _update_zoom_label(self):
+        if self.p_col is None:
+            return
         z = getattr(self.p_col, "zoom", 1.0) or 1.0
         self.zoom_lb.setText("x%.0f" % z)
+        # pan buttons only make sense once the picture is magnified
+        try:
+            for b in (self.pan_l_btn, self.pan_r_btn,
+                      self.pan_u_btn, self.pan_d_btn):
+                b.setEnabled(z > 1.0001)
+        except Exception:
+            pass
+        if not hasattr(self, "view_lb"):
+            return
+        try:
+            if self.p_col.model is None:
+                self.view_lb.setText("")
+                return
+            z0, z1 = self.p_col.visible_span()
+            self.view_lb.setText("z %.2f .. %.2f mm   r %+.3f mm"
+                                 % (z0, z1, self.p_col.center_r or 0.0))
+        except Exception:
+            self.view_lb.setText("")
 
     def zoom_in_column(self):
         self._apply_zoom(self.p_col.zoom_in)
@@ -624,6 +702,34 @@ class MainWindow(QMainWindow):
 
     def zoom_reset_column(self):
         self._apply_zoom(self.p_col.reset_zoom)
+
+    # -- panning the magnified window ---------------------------------------
+    def _pan_column(self, dz, dr):
+        if self.p_col is None or not hasattr(self.p_col, "pan_step"):
+            return
+        if (getattr(self.p_col, "zoom", 1.0) or 1.0) <= 1.0001:
+            self.say("이동: 먼저 확대하세요 ([+] 또는 [어퍼쳐 확대]).")
+            return
+        try:
+            self.p_col.pan_step(dz, dr)
+        except Exception as exc:
+            self.say("이동: %s" % exc)
+            return
+        self._update_zoom_label()
+        z0, z1 = self.p_col.visible_span()
+        self.say("이동  ->  보이는 구간 z %.2f .. %.2f mm" % (z0, z1))
+
+    def pan_left_column(self):
+        self._pan_column(-1, 0)
+
+    def pan_right_column(self):
+        self._pan_column(+1, 0)
+
+    def pan_up_column(self):
+        self._pan_column(0, +1)
+
+    def pan_down_column(self):
+        self._pan_column(0, -1)
 
     # -- right panel --------------------------------------------------------
     def _build_right(self):
